@@ -1,4 +1,4 @@
-# PRKiller
+# PKiller
 
 The fastest way to close apps on Windows 11 — a local-only process/app killer built in **Rust + GPUI**. Deliberately not a general Task Manager: one fast list, one-second refresh, and every destructive path behind an explicit confirmation.
 
@@ -8,7 +8,7 @@ No network access, no telemetry, no elevation prompt. Everything runs as your us
 
 Machine: 32 logical processors, Windows 11, session-scoped list of ~148 processes → 62 app groups. Measured 2026-12-21/22.
 
-| Metric | Task Manager | pk-tickbench (data path) | PRKiller (Rust/GPUI, debug) |
+| Metric | Task Manager | pk-tickbench (data path) | PKiller (Rust/GPUI, debug) |
 |---|---|---|---|
 | Working set | 206.5 MB | **7.8 MB** | **~86–107 MB** |
 | Private bytes | 136.4 MB | **1.5 MB** | — |
@@ -36,7 +36,7 @@ Machine: 32 logical processors, Windows 11, session-scoped list of ~148 processe
 
 ## Install (v1.0)
 
-Download **PRKiller-v1.0.0-win64.zip** from this repository's Releases page, extract it anywhere (e.g., `%LOCALAPPDATA%\Programs\PRKiller`), and run `PRKiller.exe`. No admin rights, no services, no installer ceremony — uninstall is deleting the folder.
+Download **PKiller-v1.0.0-win64.zip** from this repository's Releases page, extract it anywhere (e.g., `%LOCALAPPDATA%\Programs\PKiller`), and run `PKiller.exe`. No admin rights, no services, no installer ceremony — uninstall is deleting the folder.
 
 ## Build from source
 
@@ -60,7 +60,7 @@ Threading model (never-wait discipline): a 1 Hz background task owns the snapsho
 
 ## Distribution & release
 
-- **v1.0 ships as a portable archive** (`PRKiller-v1.0.0-win64.zip`, Release asset): extract and run, no admin rights. A code-signed installer is a future candidate.
+- **v1.0 ships as a portable archive** (`PKiller-v1.0.0-win64.zip`, Release asset): extract and run, no admin rights. A code-signed installer is a future candidate.
 - MSIX/winget are future candidates.
 - Release hygiene in place: `rust/target/` ignored, no credentials in repo, deploy keys live outside the tree.
 
