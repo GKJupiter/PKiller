@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = ["crates/pk-core", "crates/pk-win", "crates/pk-app"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# rf-gpui: production-proven GPUI fork — dependency source pinned below.
+# Copied from their workspace Cargo.toml (rev pinned there). Carries the Windows input fixes plain
+# gpui-kit 1.1 lacks — upstream swallows clicks while the app is borrowed ("a click needed a second
+# try", their issue 31): on_input answers unhandled + reentry message replay in gpui_platform_windows.
+# Verified 2026-12-21: plain crates.io gpui never fires interactivity().on_click on Windows
+# (minimal repro: real driver-level click, confirmed foreground window, zero handler hits).
+[patch.crates-io]
+gpui_bench_metrics = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui_derive_refineable = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui-macros = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui_platform = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui_platform_apple = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui_platform_ios = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui_platform_linux = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui_platform_macos = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui_platform_web = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui_renderer_d3d11 = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui_renderer_metal = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui_renderer_wgpu = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui_scheduler = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui_shared_string = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui_util = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui_http_client = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui_refineable = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui_sum_tree = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }
+gpui-component = { git = "https://github.com/gelenmedya/rf-gpui", rev = "95d23998b9da22d534b9f6d49574acea7cf2dfb6" }

@@ -1,0 +1,20 @@
+[package]
+name = "pk-app"
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pk-core = { path = "../pk-core" }
+pk-win = { path = "../pk-win" }
+# Pinned to 1.0.x on purpose: the proven combo is gpui-kit 1.0 + rf-gpui's compat
+# gpui-component 1.0 (workspace [patch]). kit 1.1 requires component ^1.1, which silently
+# invalidates the patch and breaks against the forked gpui (private FontFeatures fields).
+gpui-kit = "=1.0.0"
+# Direct pin so the rf-gpui compat patch (v1.0.0) wins resolution: without it cargo picks
+# crates.io 1.1.0 (highest satisfying ^1.0), which breaks against the forked gpui.
+gpui-component = "=1.0.0"
+# Raw HWND access for the taskbar icon (WM_SETICON); version matches gpui's own dep.
+raw-window-handle = "0.6"
+# Locale JSON parsing (Phase 3 locales); already in the tree via gpui — no new transitive deps.
+serde_json = "1"
