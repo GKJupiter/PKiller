@@ -83,12 +83,33 @@ const MARK_PNG: &[u8] = include_bytes!("../assets/pkiller-mark.png");
 // Key = the English source string; a missing entry falls back to the key itself, so
 // untranslated copy degrades to English instead of breaking. Templates use {0}/{1}.
 const EN_JSON: &str = include_str!("../locales/en.json");
-const TR_JSON: &str = include_str!("../locales/tr.json");
+
+/// All embedded locale tables, picker order. Adding a language = drop in its JSON + one row here.
+const LOCALE_FILES: [(&str, &str); 10] = [
+    ("en", EN_JSON),
+    ("tr", include_str!("../locales/tr.json")),
+    ("es", include_str!("../locales/es.json")),
+    ("it", include_str!("../locales/it.json")),
+    ("de", include_str!("../locales/de.json")),
+    ("fr", include_str!("../locales/fr.json")),
+    ("ja", include_str!("../locales/ja.json")),
+    ("zh", include_str!("../locales/zh.json")),
+    ("ko", include_str!("../locales/ko.json")),
+    ("ru", include_str!("../locales/ru.json")),
+];
+
+/// Language codes; native names are proper nouns — never translated (same rule as the brand).
+const LANG_CODES: [&str; 10] = ["en", "tr", "es", "it", "de", "fr", "ja", "zh", "ko", "ru"];
+const LANG_NAMES: [(&str, &str); 10] = [
+    ("en", "English"), ("tr", "Türkçe"), ("es", "Español"), ("it", "Italiano"),
+    ("de", "Deutsch"), ("fr", "Français"), ("ja", "日本語"), ("zh", "中文"),
+    ("ko", "한국어"), ("ru", "Русский"),
+];
 
 struct L10n {
-    lang: String, // "tr" | "en"
+    lang: String, // one of LANG_CODES
     en: std::collections::HashMap<String, String>,
-    tr: std::collections::HashMap<String, String>,
+    tables: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
 }
 
 impl L10n {
@@ -96,15 +117,25 @@ impl L10n {
         let parse = |s: &str| {
             serde_json::from_str::<std::collections::HashMap<String, String>>(s).unwrap_or_default()
         };
-        Self {
-            lang: detect_lang(),
-            en: parse(EN_JSON),
-            tr: parse(TR_JSON),
+        let mut en = std::collections::HashMap::new();
+        let mut tables = std::collections::HashMap::new();
+        for (code, json) in LOCALE_FILES {
+            let map = parse(json);
+            if code == "en" {
+                en = map;
+            } else {
+                tables.insert(code.to_string(), map);
+            }
         }
+        Self { lang: detect_lang(), en, tables }
     }
 
     fn t(&self, key: &str) -> String {
-        let map = if self.lang == "tr" { &self.tr } else { &self.en };
+        let map = if self.lang == "en" {
+            &self.en
+        } else {
+            self.tables.get(self.lang.as_str()).unwrap_or(&self.en)
+        };
         map.get(key).cloned().unwrap_or_else(|| key.to_string())
     }
 
@@ -119,18 +150,23 @@ fn lang_file_path() -> Option<std::path::PathBuf> {
         .map(|d| std::path::Path::new(&d).join("Prkiller").join("lang.txt"))
 }
 
-/// Language choice: persisted override (palette toggle) wins; else system locale seeds it.
+/// Language choice: persisted override (Language picker) wins; else system locale seeds it.
 fn detect_lang() -> String {
     if let Some(p) = lang_file_path() {
         if let Ok(s) = std::fs::read_to_string(p) {
             let s = s.trim().to_lowercase();
-            if s == "tr" || s == "en" {
+            if LANG_CODES.contains(&s.as_str()) {
                 return s;
             }
         }
     }
     let loc = pk_win::prefs::system_locale().to_lowercase();
-    if loc.starts_with("tr") { "tr".to_string() } else { "en".to_string() }
+    for code in ["tr", "es", "it", "de", "fr", "ja", "zh", "ko", "ru"] {
+        if loc.starts_with(code) {
+            return code.to_string();
+        }
+    }
+    "en".to_string()
 }
 
 fn persist_lang(lang: &str) {
@@ -342,8 +378,9 @@ pub struct Pkiller {
     self_test: Option<SelfTestResult>,
     self_test_open: bool,
     last_render_us: f64,
-    /// UI language (TR/EN) — loaded once at startup; palette toggle persists the choice.
+    /// UI language — loaded once at startup; the Language picker persists the choice.
     l10n: L10n,
+    lang_picker_open: bool,
 }
 
 impl Pkiller {
@@ -391,6 +428,7 @@ impl Pkiller {
             self_test_open: false,
             last_render_us: 0.0,
             l10n: L10n::load(),
+            lang_picker_open: false,
         }
     }
 
@@ -1580,10 +1618,8 @@ impl Pkiller {
                 self.self_test_open = true;
                 self.run_self_test(window, cx);
             }
-            PaletteCmd::LocaleToggle => {
-                let next = if self.l10n.lang == "tr" { "en" } else { "tr" };
-                self.l10n.lang = next.to_string();
-                persist_lang(next);
+            PaletteCmd::LanguagePicker => {
+                self.lang_picker_open = true;
             }
         }
         cx.notify();
@@ -1737,6 +1773,44 @@ impl Pkiller {
         scrim.child(div().pt(px(64.)).child(card))
     }
 
+    /// Language picker card — ten native names; click sets + persists, scrim/Esc dismisses.
+    fn lang_picker_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut card = div().v_flex().w(px(360.)).rounded(px(12.)).bg(card_bg()).py(px(6.))
+            .child(
+                div().px_3().pt(px(8.)).pb(px(4.))
+                    .child(Label::new(self.t("Language")).text_size(px(13.5)).text_color(ink())),
+            );
+        for (code, name) in LANG_NAMES {
+            let active = code == self.l10n.lang;
+            let c = code.to_string();
+            let row = div().h(px(32.)).mx_2().px_3().rounded(px(6.))
+                .flex().items_center().justify_between()
+                .text_size(px(12.5))
+                .text_color(if active { accent() } else { ink() })
+                .child(Label::new(name.to_string()))
+                .child(Label::new(if active { "✓" } else { "" }).text_size(px(12.)).text_color(accent()));
+            let row = click(row, format!("langrow_{}", code), cx.listener(move |this: &mut Pkiller, _, _, cx| {
+                this.l10n.lang = c.clone();
+                persist_lang(&c);
+                this.lang_picker_open = false;
+                cx.notify();
+            }));
+            card = card.child(row);
+        }
+        // Card swallows clicks so the scrim doesn't dismiss on in-card interaction.
+        let card = click(card, "lang_card", cx.listener(|_this: &mut Pkiller, _, _, cx| {
+            cx.stop_propagation();
+        }));
+        let scrim = div().absolute().w_full().h_full()
+            .bg(scrim_bg())
+            .flex().justify_center().items_start();
+        let scrim = click(scrim, "lang_scrim", cx.listener(|this: &mut Pkiller, _, _, cx| {
+            this.lang_picker_open = false;
+            cx.notify();
+        }));
+        scrim.child(div().pt(px(64.)).child(card))
+    }
+
     /// Space-preview card (DirectLook-style): command line, owner, parent, start time and
     /// CPU/MEM sparkline history for the selected group. Values read live; extras arrive off-thread.
     fn preview_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1867,7 +1941,7 @@ enum PaletteCmd {
     View(usize),
     ClearView,
     RunSelfTest,
-    LocaleToggle,
+    LanguagePicker,
 }
 
 impl PaletteCmd {
@@ -1881,7 +1955,7 @@ impl PaletteCmd {
         PaletteCmd::View(2),
         PaletteCmd::ClearView,
         PaletteCmd::RunSelfTest,
-        PaletteCmd::LocaleToggle,
+        PaletteCmd::LanguagePicker,
     ];
 
     fn label(self, paused: bool, l10n: &L10n) -> String {
@@ -1897,10 +1971,7 @@ impl PaletteCmd {
             }
             PaletteCmd::ClearView => l10n.t("Clear saved view"),
             PaletteCmd::RunSelfTest => l10n.t("Run self-test — measure tick, enumeration, UI pass"),
-            // Target language is a proper noun — never translated; the label names what you switch TO.
-            PaletteCmd::LocaleToggle => {
-                if l10n.lang == "tr" { "Locale: English" } else { "Locale: Türkçe" }.to_string()
-            }
+            PaletteCmd::LanguagePicker => l10n.t("Language"),
         }
     }
 
@@ -2086,6 +2157,9 @@ impl Render for Pkiller {
         if self.self_test_open {
             body = body.child(self.selftest_overlay(cx));
         }
+        if self.lang_picker_open {
+            body = body.child(self.lang_picker_overlay(cx));
+        }
         self.last_render_us = render_t0.elapsed().as_secs_f64() * 1_000_000.0;
         body
     }
@@ -2148,6 +2222,11 @@ fn main() {
                         }
                         if this.session_log_open && k == "escape" {
                             this.session_log_open = false;
+                            cx.notify();
+                            return;
+                        }
+                        if this.lang_picker_open && k == "escape" {
+                            this.lang_picker_open = false;
                             cx.notify();
                             return;
                         }

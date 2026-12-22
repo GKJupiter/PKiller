@@ -30,7 +30,7 @@ Machine: 32 logical processors, Windows 11, session-scoped list of ~148 processe
 - **Keyboard-first**: `Del` ends the selection, `/` focuses search, `Space` previews, `Esc` closes everything.
 - **Saved views**: built-in presets (Browsers / Dev tools / Messaging) filter the list like search does.
 - **Session activity log**: what was closed this run — logged, not undone.
-- **TR + EN locales**: language auto-detected from Windows; palette command switches and persists the choice. Untranslated strings fall back to English by design.
+- **10 locales** (EN · TR · ES · IT · DE · FR · JA · ZH · KO · RU): auto-detected from Windows; the Language picker in the command palette switches and persists the choice. Untranslated strings fall back to English by design.
 - **Motion**: critically-damped spring expand/collapse (gated by the Windows reduced-motion setting), Mica backdrop, window size/position memory with jitter guards.
 - **Safety contract**: PID-reuse revalidation before every stop, no automatic elevation, confirmations for force-stop/batch/service-stop, other-session processes hidden, core processes excluded, CPU normalized 0–100 %.
 
