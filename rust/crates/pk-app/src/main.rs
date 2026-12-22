@@ -1,4 +1,4 @@
-//! prkiller-app — the PRKiller window on GPUI Kit, built to PRkiller-UI-PLAN.md v1.0.
+//! pkiller-app — the PKiller window on GPUI Kit.
 //!
 //! Phase 2 increment 1 (this file): plan chrome — TitleBar strip with the current view name next
 //! to the app name, left nav rail, command bar (pause + End selected), status bar; REAL stop
@@ -142,7 +142,7 @@ fn persist_lang(lang: &str) {
     }
 }
 
-/// Asset source wrapper: serves the embedded PRKiller mark, delegates everything else
+/// Asset source wrapper: serves the embedded PKiller mark, delegates everything else
 /// (kit's bundled lucide icons etc.) to gpui-kit's default source. Needed because gpui
 /// paints SVG elements as monochrome masks — full-color art must go through raster images.
 struct AppAssets;
@@ -283,7 +283,7 @@ enum PendingOp {
     ServiceStop { name: String },
 }
 
-pub struct Prkiller {
+pub struct Pkiller {
     view: ViewKind,
     groups: Vec<AppGroup>,
     flat: Vec<ProcessInfo>,
@@ -346,9 +346,9 @@ pub struct Prkiller {
     l10n: L10n,
 }
 
-impl Prkiller {
+impl Pkiller {
     fn new() -> Self {
-        Prkiller {
+        Pkiller {
             view: ViewKind::Processes,
             groups: Vec::new(),
             flat: Vec::new(),
@@ -422,7 +422,7 @@ impl Prkiller {
             let startup = pk_win::startup::enumerate_startup();
             let services = pk_win::services::enumerate_services();
             let sessions = pk_win::sessions::enumerate_sessions();
-            _ = this.update_in(window, move |view: &mut Prkiller, _, cx| {
+            _ = this.update_in(window, move |view: &mut Pkiller, _, cx| {
                 view.startup = Some(startup);
                 view.services = Some(services);
                 view.sessions = Some(sessions);
@@ -450,7 +450,7 @@ impl Prkiller {
                 let groups =
                     presenter.present(&snapshot, source.current_session_id(), None, SortOrder::DEFAULT);
 
-                _ = this.update_in(window, move |view: &mut Prkiller, window, cx| {
+                _ = this.update_in(window, move |view: &mut Pkiller, window, cx| {
                     // Window-size memory: persist bounds when they change (checked each tick;
                     // the file write only happens after an actual move/resize). Win11 frame
                     // math shifts the realized rect a few px vs the requested bounds (border/
@@ -557,7 +557,7 @@ impl Prkiller {
                 let dt = last.elapsed().as_secs_f32().min(0.05);
                 last = Instant::now();
                 let k = key.clone(); // fresh owned copy per iteration (closure moves it)
-                let done = this.update_in(window, move |view: &mut Prkiller, _, cx| {
+                let done = this.update_in(window, move |view: &mut Pkiller, _, cx| {
                     if view.expand_gens.get(&k).copied() != Some(pump_gen) {
                         return true; // superseded by a newer pump
                     }
@@ -713,7 +713,7 @@ impl Prkiller {
     fn refresh_startup(&self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, window| {
             let startup = pk_win::startup::enumerate_startup();
-            _ = this.update_in(window, move |view: &mut Prkiller, _, cx| {
+            _ = this.update_in(window, move |view: &mut Pkiller, _, cx| {
                 view.startup = Some(startup);
                 cx.notify();
             });
@@ -725,7 +725,7 @@ impl Prkiller {
     fn refresh_services(&self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, window| {
             let services = pk_win::services::enumerate_services();
-            _ = this.update_in(window, move |view: &mut Prkiller, _, cx| {
+            _ = this.update_in(window, move |view: &mut Pkiller, _, cx| {
                 view.services = Some(services);
                 cx.notify();
             });
@@ -736,7 +736,7 @@ impl Prkiller {
     // ---------- chrome ----------
 
     fn title_bar(&self) -> impl IntoElement {
-        // Prototype .titlebar parity: [mark] gap [PRKiller] gap [|] gap [current view], left
+        // Prototype .titlebar parity: [mark] gap [PKiller] gap [|] gap [current view], left
         // anchored. TitleBar's own container is justify_between with an 80px start pad, so the
         // group goes in ONE child (scatter fix) and pl(14.) overrides the pad via refine_style.
         TitleBar::new()
@@ -750,7 +750,7 @@ impl Prkiller {
                     )
                     .child(
                         div().text_size(px(12.5)).text_color(ink())
-                            .child(Label::new("PRKiller")),
+                            .child(Label::new("PKiller")),
                     )
                     .child(div().w(px(1.)).h(px(16.)).bg(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.13 }))
                     .child(
@@ -783,7 +783,7 @@ impl Prkiller {
                 .text_color(if active { accent() } else { ink_dim() })
                 .child(Icon::default().data(svg).size(px(19.)))
                 .child(Label::new(self.t(v.label())));
-            col = col.child(click(btn, format!("rail_{}", v.label()), cx.listener(move |this: &mut Prkiller, _, _, cx| {
+            col = col.child(click(btn, format!("rail_{}", v.label()), cx.listener(move |this: &mut Pkiller, _, _, cx| {
                 this.view = v;
                 cx.notify();
             })));
@@ -815,7 +815,7 @@ impl Prkiller {
             .text_size(px(12.)).text_color(ink())
             .child(Icon::default().data(pause_icon).size(px(14.)))
             .child(Label::new(if self.paused { "Resume" } else { "Pause" }));
-        let pause_btn = click(pause_btn, "pause", cx.listener(|this: &mut Prkiller, _, _, cx| {
+        let pause_btn = click(pause_btn, "pause", cx.listener(|this: &mut Pkiller, _, _, cx| {
             this.paused = !this.paused;
             cx.notify();
         }));
@@ -834,7 +834,7 @@ impl Prkiller {
             .text_color(if has_selection { danger() } else { ink_faint() })
             .child(Icon::default().data(SVG_POWER).size(px(13.)))
             .child(Label::new(self.t("End")));
-        let end_btn = click(end_btn, "end_apps", cx.listener(|this: &mut Prkiller, _, _, cx| {
+        let end_btn = click(end_btn, "end_apps", cx.listener(|this: &mut Pkiller, _, _, cx| {
             if this.selected.is_empty() {
                 return;
             }
@@ -969,7 +969,7 @@ impl Prkiller {
                 .flex().items_center().justify_center()
                 .text_size(px(10.)).text_color(white())
                 .child(Label::new(if selected { "✓" } else { "" }));
-            let cb = click(cb, format!("cb_{}", cb_key), cx.listener(move |this: &mut Prkiller, _, _, cx| {
+            let cb = click(cb, format!("cb_{}", cb_key), cx.listener(move |this: &mut Pkiller, _, _, cx| {
                 cx.stop_propagation();
                 this.toggle_select(cb_key.clone());
                 cx.notify();
@@ -982,7 +982,7 @@ impl Prkiller {
                     .flex().items_center().justify_center()
                     .text_size(px(11.)).text_color(ink_dim())
                     .child(Label::new(if expanded { "▾" } else { "▸" }));
-                click(c, format!("chev_{}", chev_key), cx.listener(move |this: &mut Prkiller, _, window, cx| {
+                click(c, format!("chev_{}", chev_key), cx.listener(move |this: &mut Pkiller, _, window, cx| {
                     cx.stop_propagation();
                     this.toggle_expand(chev_key.clone(), window, cx);
                 }))
@@ -1004,7 +1004,7 @@ impl Prkiller {
                     .flex().items_center().justify_center()
                     .text_color(danger())
                     .child(Icon::default().data(SVG_POWER).size(px(13.)));
-                let e = click(e, format!("end_{}", end_key), cx.listener(move |this: &mut Prkiller, _, _, cx| {
+                let e = click(e, format!("end_{}", end_key), cx.listener(move |this: &mut Pkiller, _, _, cx| {
                     cx.stop_propagation();
                     this.end_one(end_key.clone());
                     cx.notify();
@@ -1032,7 +1032,7 @@ impl Prkiller {
                 .child(div().w(px(104.)).flex().justify_end().text_size(px(12.)).text_color(ink_dim())
                     .child(Label::new(format!("{:.1} MB/s", rate_mbs))))
                 .child(end_cell);
-            let row = click(row, format!("row_{}", row_key), cx.listener(move |this: &mut Prkiller, _, _, cx| {
+            let row = click(row, format!("row_{}", row_key), cx.listener(move |this: &mut Pkiller, _, _, cx| {
                 this.toggle_select(row_key.clone());
                 cx.notify();
             }));
@@ -1094,7 +1094,7 @@ impl Prkiller {
             Some(w) => cell.w(px(w)).justify_end(),
             None => cell.flex_1(),
         };
-        click(cell, format!("sort_{}", label), cx.listener(move |this: &mut Prkiller, _, _, cx| {
+        click(cell, format!("sort_{}", label), cx.listener(move |this: &mut Pkiller, _, _, cx| {
             let dir = if this.sort.metric == metric
                 && this.sort.direction == SortDirection::Descending
             {
@@ -1224,7 +1224,7 @@ impl Prkiller {
                         let track = track
                             .child(div().w(px(16.)).h(px(16.)).rounded(px(8.)).bg(white()));
                         click(track, format!("startup_toggle_{}", ename),
-                            cx.listener(move |this: &mut Prkiller, _, window, cx| {
+                            cx.listener(move |this: &mut Pkiller, _, window, cx| {
                                 let target = !on;
                                 match pk_win::startup::set_startup_enabled(&ename, target) {
                                     Ok(()) => {
@@ -1368,7 +1368,7 @@ impl Prkiller {
 
                     // Actions (prototype): running → danger Stop behind the confirm dialog;
                     // stopped → Start, instant + additive. Unelevated failures surface honestly
-                    // in the status bar — PRKiller never auto-elevates.
+                    // in the status bar — PKiller never auto-elevates.
                     let sname = s.name.clone();
                     let action: Div = if s.running {
                         let btn = div().h(px(26.)).px(px(10.)).rounded(px(7.))
@@ -1377,7 +1377,7 @@ impl Prkiller {
                             .text_size(px(11.5)).text_color(danger())
                             .child(Label::new(self.t("Stop")));
                         click(btn, format!("svc_stop_{}", sname),
-                            cx.listener(move |this: &mut Prkiller, _, _, cx| {
+                            cx.listener(move |this: &mut Pkiller, _, _, cx| {
                                 this.pending_op = Some(PendingOp::ServiceStop { name: sname.clone() });
                                 cx.notify();
                             }))
@@ -1389,7 +1389,7 @@ impl Prkiller {
                             .text_size(px(11.5)).text_color(ink())
                             .child(Label::new(self.t("Start")));
                         click(btn, format!("svc_start_{}", sname),
-                            cx.listener(move |this: &mut Prkiller, _, window, cx| {
+                            cx.listener(move |this: &mut Pkiller, _, window, cx| {
                                 match pk_win::services::start_service(&sname) {
                                     Ok(()) => this.status_note = Some(format!("Started {}.", sname)),
                                     Err(e) => this.status_note = Some(format!("Could not start {}: {}", sname, e)),
@@ -1440,7 +1440,7 @@ impl Prkiller {
         let scrim = div().absolute().w_full().h_full()
             .bg(scrim_bg())
             .flex().items_center().justify_center();
-        let scrim = click(scrim, "dlg_scrim", cx.listener(|this: &mut Prkiller, _, _, cx| {
+        let scrim = click(scrim, "dlg_scrim", cx.listener(|this: &mut Pkiller, _, _, cx| {
             this.pending_stop = None;
             cx.notify();
         }));
@@ -1450,7 +1450,7 @@ impl Prkiller {
             .flex().items_center()
             .text_size(px(12.5)).text_color(ink())
             .child(Label::new(self.t("Cancel")));
-        let cancel_btn = click(cancel_btn, "dlg_cancel", cx.listener(|this: &mut Prkiller, _, _, cx| {
+        let cancel_btn = click(cancel_btn, "dlg_cancel", cx.listener(|this: &mut Pkiller, _, _, cx| {
             this.pending_stop = None;
             cx.notify();
         }));
@@ -1460,7 +1460,7 @@ impl Prkiller {
             .flex().items_center()
             .text_size(px(12.5)).text_color(white())
             .child(Label::new(if force { "Force stop" } else { "Close all" }));
-        let ok_btn = click(ok_btn, "dlg_ok", cx.listener(|this: &mut Prkiller, _, _, cx| {
+        let ok_btn = click(ok_btn, "dlg_ok", cx.listener(|this: &mut Pkiller, _, _, cx| {
             this.execute_pending();
             cx.notify();
         }));
@@ -1479,7 +1479,7 @@ impl Prkiller {
                     .child(cancel_btn)
                     .child(ok_btn),
             );
-        let card = click(card, "dlg_card", cx.listener(|_this: &mut Prkiller, _, _, cx| {
+        let card = click(card, "dlg_card", cx.listener(|_this: &mut Pkiller, _, _, cx| {
             cx.stop_propagation();
         }));
 
@@ -1497,7 +1497,7 @@ impl Prkiller {
         let scrim = div().absolute().w_full().h_full()
             .bg(scrim_bg())
             .flex().items_center().justify_center();
-        let scrim = click(scrim, "dlg_scrim_op", cx.listener(|this: &mut Prkiller, _, _, cx| {
+        let scrim = click(scrim, "dlg_scrim_op", cx.listener(|this: &mut Pkiller, _, _, cx| {
             this.pending_op = None;
             cx.notify();
         }));
@@ -1506,7 +1506,7 @@ impl Prkiller {
             .flex().items_center()
             .text_size(px(12.5)).text_color(ink())
             .child(Label::new(self.t("Cancel")));
-        let cancel_btn = click(cancel_btn, "dlg_cancel_op", cx.listener(|this: &mut Prkiller, _, _, cx| {
+        let cancel_btn = click(cancel_btn, "dlg_cancel_op", cx.listener(|this: &mut Pkiller, _, _, cx| {
             this.pending_op = None;
             cx.notify();
         }));
@@ -1515,7 +1515,7 @@ impl Prkiller {
             .flex().items_center()
             .text_size(px(12.5)).text_color(white())
             .child(Label::new(self.t("Stop")));
-        let ok_btn = click(ok_btn, "dlg_ok_op", cx.listener(|this: &mut Prkiller, _, window, cx| {
+        let ok_btn = click(ok_btn, "dlg_ok_op", cx.listener(|this: &mut Pkiller, _, window, cx| {
             this.execute_pending_op(window, cx);
         }));
 
@@ -1533,7 +1533,7 @@ impl Prkiller {
                     .child(cancel_btn)
                     .child(ok_btn),
             );
-        let card = click(card, "dlg_card_op", cx.listener(|_this: &mut Prkiller, _, _, cx| {
+        let card = click(card, "dlg_card_op", cx.listener(|_this: &mut Pkiller, _, _, cx| {
             cx.stop_propagation();
         }));
 
@@ -1622,7 +1622,7 @@ impl Prkiller {
             let ws_after = pk_win::prefs::process_ws_bytes(std::process::id() as i32)
                 .map(|b| b as f64 / 1_048_576.0)
                 .unwrap_or(0.0);
-            _ = this.update_in(window, move |view: &mut Prkiller, _, cx| {
+            _ = this.update_in(window, move |view: &mut Pkiller, _, cx| {
                 view.self_test = Some(SelfTestResult {
                     enum_ms,
                     tick_ms,
@@ -1666,7 +1666,7 @@ impl Prkiller {
                 .child(Label::new(cmd.label(self.paused, &self.l10n)));
             if enabled {
                 card = card.child(click(row, format!("pal_cmd_{i}"),
-                    cx.listener(move |this: &mut Prkiller, _, window, cx| {
+                    cx.listener(move |this: &mut Pkiller, _, window, cx| {
                         this.palette_open = false;
                         this.exec_palette_cmd(cmd, window, cx);
                     })));
@@ -1675,14 +1675,14 @@ impl Prkiller {
             }
         }
         // Card swallows clicks so the scrim doesn't dismiss on in-card interaction.
-        let card = click(card, "pal_card", cx.listener(|_this: &mut Prkiller, _, _, cx| {
+        let card = click(card, "pal_card", cx.listener(|_this: &mut Pkiller, _, _, cx| {
             cx.stop_propagation();
         }));
 
         let scrim = div().absolute().w_full().h_full()
             .bg(scrim_bg())
             .flex().justify_center().items_start();
-        let scrim = click(scrim, "pal_scrim", cx.listener(|this: &mut Prkiller, _, _, cx| {
+        let scrim = click(scrim, "pal_scrim", cx.listener(|this: &mut Pkiller, _, _, cx| {
             this.palette_open = false;
             cx.notify();
         }));
@@ -1724,13 +1724,13 @@ impl Prkiller {
             }
         }
         // Card swallows clicks; scrim dismisses (same pattern as the palette).
-        let card = click(card, "log_card", cx.listener(|_this: &mut Prkiller, _, _, cx| {
+        let card = click(card, "log_card", cx.listener(|_this: &mut Pkiller, _, _, cx| {
             cx.stop_propagation();
         }));
         let scrim = div().absolute().w_full().h_full()
             .bg(scrim_bg())
             .flex().justify_center().items_start();
-        let scrim = click(scrim, "log_scrim", cx.listener(|this: &mut Prkiller, _, _, cx| {
+        let scrim = click(scrim, "log_scrim", cx.listener(|this: &mut Pkiller, _, _, cx| {
             this.session_log_open = false;
             cx.notify();
         }));
@@ -1743,7 +1743,7 @@ impl Prkiller {
         let scrim = div().absolute().w_full().h_full()
             .bg(scrim_bg())
             .flex().justify_center().items_start();
-        let scrim = click(scrim, "prev_scrim", cx.listener(|this: &mut Prkiller, _, _, cx| {
+        let scrim = click(scrim, "prev_scrim", cx.listener(|this: &mut Pkiller, _, _, cx| {
             this.preview_open = false;
             cx.notify();
         }));
@@ -1752,7 +1752,7 @@ impl Prkiller {
             // Selection vanished (app ended mid-preview) — honest empty card; Esc/scrim closes.
             let card = div().w(px(420.)).rounded(px(12.)).bg(card_bg()).p_4()
                 .child(Label::new(self.t("Selected app is no longer running.")).text_size(px(12.5)).text_color(ink_dim()));
-            let card = click(card, "prev_card", cx.listener(|_this: &mut Prkiller, _, _, cx| {
+            let card = click(card, "prev_card", cx.listener(|_this: &mut Pkiller, _, _, cx| {
                 cx.stop_propagation();
             }));
             return scrim.child(div().pt(px(64.)).child(card));
@@ -1804,7 +1804,7 @@ impl Prkiller {
                 .child(spark_bars(&mem_vec, accent())))
             .child(Label::new(self.t("Space toggles · Esc closes")).text_size(px(10.5)).text_color(ink_faint()));
 
-        let card = click(card, "prev_card", cx.listener(|_this: &mut Prkiller, _, _, cx| {
+        let card = click(card, "prev_card", cx.listener(|_this: &mut Pkiller, _, _, cx| {
             cx.stop_propagation();
         }));
         scrim.child(div().pt(px(64.)).child(card))
@@ -1816,7 +1816,7 @@ impl Prkiller {
         let scrim = div().absolute().w_full().h_full()
             .bg(scrim_bg())
             .flex().justify_center().items_start();
-        let scrim = click(scrim, "st_scrim", cx.listener(|this: &mut Prkiller, _, _, cx| {
+        let scrim = click(scrim, "st_scrim", cx.listener(|this: &mut Pkiller, _, _, cx| {
             this.self_test_open = false;
             cx.notify();
         }));
@@ -1849,7 +1849,7 @@ impl Prkiller {
             card = card.child(row(self.t("Status"), "No results yet.".into()));
         }
 
-        let card = click(card, "st_card", cx.listener(|_this: &mut Prkiller, _, _, cx| {
+        let card = click(card, "st_card", cx.listener(|_this: &mut Pkiller, _, _, cx| {
             cx.stop_propagation();
         }));
         scrim.child(div().pt(px(64.)).child(card))
@@ -2009,7 +2009,7 @@ fn spark_bars(samples: &[f64], color: Rgba) -> impl IntoElement {
     row
 }
 
-impl Render for Prkiller {
+impl Render for Pkiller {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_t0 = Instant::now(); // UI-pass timing for the self-test card
         if !self.tick_started {
@@ -2105,7 +2105,7 @@ fn main() {
             Theme::change(ThemeMode::Dark, None, cx);
 
             // TitleBar component base: transparent native titlebar + app-owned dragging, so the
-            // custom strip (mark · PRKiller · current view name) owns the top of the window.
+            // custom strip (mark · PKiller · current view name) owns the top of the window.
             let mut opts = TitleBar::window_options();
             opts.window_background = WindowBackgroundAppearance::MicaBackdrop;
             opts.window_min_size = Some(size(px(640.), px(480.)));
@@ -2113,11 +2113,11 @@ fn main() {
                 load_window_bounds().unwrap_or_else(default_window_bounds),
             ));
             if let Some(tb) = opts.titlebar.as_mut() {
-                tb.title = Some("PRKiller".into()); // taskbar / alt-tab label
+                tb.title = Some("PKiller".into()); // taskbar / alt-tab label
             }
 
             gpui_kit::open_window(opts, cx, |_, cx| {
-                let view = cx.new(|_| Prkiller::new());
+                let view = cx.new(|_| Pkiller::new());
                 // Phase 3 keyboard-first control: intercept before action dispatch so global
                 // shortcuts work regardless of focus. While a text field has focus the platform
                 // reports CharacterInput preference — typing keys then pass through untouched.
@@ -2127,7 +2127,7 @@ fn main() {
                     let k = ks.key.to_ascii_lowercase();
                     let m = &ks.modifiers;
                     let typing = event.input_preference == InputPreference::CharacterInput;
-                    let _ = v.update(cx, move |this: &mut Prkiller, cx| {
+                    let _ = v.update(cx, move |this: &mut Pkiller, cx| {
                         if m.control && m.shift && k == "p" {
                             if this.pending_stop.is_none() && this.pending_op.is_none() {
                                 this.palette_open = !this.palette_open;
@@ -2192,7 +2192,7 @@ fn main() {
                                         cx.spawn_in(window, async move |this, window| {
                                             let cl = pk_win::preview::command_line(pid);
                                             let ow = pk_win::preview::owner_name(pid);
-                                            _ = this.update_in(window, move |view: &mut Prkiller, _, cx| {
+                                            _ = this.update_in(window, move |view: &mut Pkiller, _, cx| {
                                                 if view.preview_key.as_deref() == Some(key.as_str()) {
                                                     view.preview_extra = Some(PreviewExtra { cmd_line: cl, owner: ow });
                                                     cx.notify();
@@ -2209,7 +2209,7 @@ fn main() {
                     });
                 });
                 // Keep the subscription alive on the entity — a dropped Subscription unsubscribes.
-                view.update(cx, |this: &mut Prkiller, _| this.shortcut_subs.push(sub));
+                view.update(cx, |this: &mut Pkiller, _| this.shortcut_subs.push(sub));
                 view
             })
             .detach_and_log_err(cx);

@@ -139,11 +139,11 @@ fn query_start_type(scm: windows::Win32::System::Services::SC_HANDLE, name: &str
 }
 
 /// Friendly message for a failed service call: elevation is the overwhelmingly common cause
-/// (PRKiller never auto-elevates), so it gets an explicit hint; everything else keeps the
+/// (PKiller never auto-elevates), so it gets an explicit hint; everything else keeps the
 /// system message + code.
 fn svc_err(e: windows::core::Error) -> String {
     if e.code().0 == 0x8007_0005u32 as i32 || e.to_string().contains("denied") {
-        "Access denied — PRKiller runs unelevated; run it as administrator for this action.".to_string()
+        "Access denied — PKiller runs unelevated; run it as administrator for this action.".to_string()
     } else {
         format!("{} (code 0x{:X}).", e, e.code().0)
     }
