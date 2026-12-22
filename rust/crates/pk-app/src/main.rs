@@ -19,7 +19,6 @@ use gpui::*;
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, Theme, ThemeMode, TitleBar};
 use pk_core::model::{AppGroup, AppStopTarget, ProcessInfo, ServiceInfo, StartupEntry, StopAction, UserSession};
 use pk_core::{CpuSampler, MetricsAggregator, ProcessListPresenter, SortDirection, SortMetric, SortOrder, StopPlanner};
@@ -71,6 +70,8 @@ const SVG_STARTUP: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 const SVG_USERS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M15 19.5v-1.2a3.5 3.5 0 0 0-3.5-3.5H6.5A3.5 3.5 0 0 0 3 18.3v1.2"/><circle cx="9" cy="8" r="3.2"/><path d="M16.5 11.2a3 3 0 1 0-1.9-5.3"/><path d="M21 19.4v-1a3.3 3.3 0 0 0-2.4-3.1"/></svg>"##;
 const SVG_SERVICES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><line x1="12" y1="2.8" x2="12" y2="5.4"/><line x1="12" y1="18.6" x2="12" y2="21.2"/><line x1="2.8" y1="12" x2="5.4" y2="12"/><line x1="18.6" y1="12" x2="21.2" y2="12"/><line x1="5.3" y1="5.3" x2="7.1" y2="7.1"/><line x1="16.9" y1="16.9" x2="18.7" y2="18.7"/><line x1="5.3" y1="18.7" x2="7.1" y2="16.9"/><line x1="16.9" y1="7.1" x2="18.7" y2="5.3"/></svg>"##;
 const SVG_SEARCH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>"##;
+/// Settings gear — same lucide geometry the kit icon set ships (ISC), stroke-matched to the rail icons.
+const SVG_GEAR: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>"##;
 
 /// The original PKiller icon (multi-size .ico), embedded for WM_SETICON at startup.
 const TASKBAR_ICO: &[u8] = include_bytes!("../assets/pkiller.ico");
@@ -381,6 +382,19 @@ pub struct Pkiller {
     /// UI language — loaded once at startup; the Language picker persists the choice.
     l10n: L10n,
     lang_picker_open: bool,
+    /// Manual list scroll offset (px) per view key. gpui-fast never lets kit's overflow
+    /// wrapper overflow (the area stretches to content height → dead wheel + no bar), so
+    /// scrolling is driven here via on_scroll_wheel + a custom draggable scrollbar.
+    scroll_off: HashMap<String, f32>,
+    gear_top: f32,
+    /// Active thumb drag: (view key, cursor y at grab, offset at grab). Self-heals when the
+    /// button releases outside the window (mouse-move without pressed_button clears it).
+    scroll_drag: Option<(String, f32, f32)>,
+    /// List viewport height (px): window height minus fixed chrome (title 34 + command 54
+    /// + header 34 + status 32 = 154). Refreshed every render; window is resizable.
+    viewport_h: f32,
+    /// Settings / keyboard-shortcuts overlay — gear button pinned to the rail bottom.
+    settings_open: bool,
 }
 
 impl Pkiller {
@@ -429,6 +443,11 @@ impl Pkiller {
             last_render_us: 0.0,
             l10n: L10n::load(),
             lang_picker_open: false,
+            scroll_off: HashMap::new(),
+            gear_top: 579.0,
+            scroll_drag: None,
+            viewport_h: 600.0,
+            settings_open: false,
         }
     }
 
@@ -644,10 +663,8 @@ impl Pkiller {
         let targets: Vec<AppStopTarget> = chosen.iter().map(AppStopTarget::from_group).collect();
 
         if planner.requires_confirmation(&targets, action) {
-            let msg = planner.confirmation_message(&targets, action);
-            let mut lines = msg.splitn(2, "\r\n");
-            let title = lines.next().unwrap_or_default().to_string();
-            let body = lines.next().unwrap_or_default().to_string();
+            // Localized at the UI layer — pk-core keeps its verbatim English contract.
+            let (title, body) = self.stop_confirmation_texts(&targets, action);
             self.pending_stop = Some(PendingStop { action, title, body, targets });
         } else {
             // Single graceful close — straight through, no confirmation (ported rule).
@@ -690,14 +707,13 @@ impl Pkiller {
                 stop_detail("graceful close", outcome.acted, outcome.skipped),
             );
         } else {
-            let planner = StopPlanner;
             let targets = vec![target];
-            let msg = planner.confirmation_message(&targets, StopAction::ForceStop);
-            let mut lines = msg.splitn(2, "\r\n");
+            // Force always confirms (ported rule); texts localized at the UI layer.
+            let (title, body) = self.stop_confirmation_texts(&targets, StopAction::ForceStop);
             self.pending_stop = Some(PendingStop {
                 action: StopAction::ForceStop,
-                title: lines.next().unwrap_or_default().to_string(),
-                body: lines.next().unwrap_or_default().to_string(),
+                title,
+                body,
                 targets,
             });
         }
@@ -738,8 +754,8 @@ impl Pkiller {
         match op {
             PendingOp::ServiceStop { name } => {
                 match pk_win::services::stop_service(&name) {
-                    Ok(()) => self.status_note = Some(format!("Stop requested for {}.", name)),
-                    Err(e) => self.status_note = Some(format!("Could not stop {}: {}", name, e)),
+                    Ok(()) => self.status_note = Some(self.t_fmt("Stop requested for {0}.", &name, "")),
+                    Err(e) => self.status_note = Some(self.t_fmt("Could not stop {0}: {1}", &name, &e.to_string())),
                 }
                 self.refresh_services(window, cx);
             }
@@ -802,7 +818,11 @@ impl Pkiller {
         // gpui-kit quirk (probe-verified): children of an h_flex row only PAINT when they fill
         // the cross axis — hence h_full() on the column. Buttons stack icon + label per the
         // prototype's .rail-btn (flex column: 19px SVG over a 10.5px label).
-        let mut col = div().v_flex().w(px(72.)).h_full().pt(px(10.)).pb(px(8.)).px(px(6.)).gap_1()
+        // `.relative()` anchors the absolutely-positioned settings gear at the rail bottom.
+        // (A flex_1 spacer was tried first and FAILED probe-verified: this fork's vertical
+        // flex gives the spacer the full height and pushes the gear off-window — horizontal
+        // spacers are fine, vertical ones are not. Absolute placement is deterministic.)
+        let mut col = div().v_flex().w(px(72.)).h_full().relative().pt(px(10.)).pb(px(8.)).px(px(6.)).gap_1()
             .border_r_1().border_color(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 });
         for v in ViewKind::ALL {
             let active = self.view == v;
@@ -829,6 +849,26 @@ impl Pkiller {
         col
     }
 
+    /// Settings gear pinned to the rail bottom. Mounted at BODY level (not inside the rail):
+    /// probe-verified that absolute children of the flex rail column never paint in this
+    /// fork, while body-level absolutes do (the overlay scrims use exactly this). Top is
+    /// computed from the client height: gear_bottom_margin 8 + height 54.
+    fn gear_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let gear = div().v_flex().items_center().justify_center().gap_1()
+            .absolute().top(px(self.gear_top)).left(px(6.)).w(px(60.)).h(px(54.))
+            .pt(px(9.)).pb(px(8.))
+            .rounded(px(8.))
+            .bg(transparent())
+            .text_size(px(10.5))
+            .text_color(ink_dim())
+            .child(Icon::default().data(SVG_GEAR).size(px(19.)))
+            .child(Label::new(self.t("Settings")));
+        click(gear, "rail_settings", cx.listener(|this: &mut Pkiller, _, _, cx| {
+            this.settings_open = true;
+            cx.notify();
+        }))
+    }
+
     fn command_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_selection = !self.selected.is_empty();
 
@@ -852,7 +892,7 @@ impl Pkiller {
             .flex().items_center().gap_2()
             .text_size(px(12.)).text_color(ink())
             .child(Icon::default().data(pause_icon).size(px(14.)))
-            .child(Label::new(if self.paused { "Resume" } else { "Pause" }));
+            .child(Label::new(self.t(if self.paused { "Resume" } else { "Pause" })));
         let pause_btn = click(pause_btn, "pause", cx.listener(|this: &mut Pkiller, _, _, cx| {
             this.paused = !this.paused;
             cx.notify();
@@ -918,10 +958,136 @@ impl Pkiller {
             .children(self.status_note.as_ref().map(|n| {
                 div().text_color(accent()).child(Label::new(n.clone()))
             }))
-            .child(Label::new(format!("tick {}", self.tick)))
+            .child(Label::new(self.t_fmt("tick {0}", &self.tick.to_string(), "")))
     }
 
     // ---------- content per view ----------
+
+    /// Manual scroll region — replaces kit's `overflow_y_scrollbar` wrapper, which never
+    /// overflows under gpui-fast (the area stretches to content height → dead wheel + no bar;
+    /// probe-verified 2026-12-22). Structure: clip container → negative-margin content +
+    /// custom scrollbar overlay. Wheel via `on_scroll_wheel`; the bar gives mouse-drag
+    /// navigation (user request). Offsets are per-view and survive tab switches.
+    fn scroll_area(&self, key: &str, content_h: f32, inner: Div, cx: &mut Context<Self>) -> impl IntoElement {
+        let vh = self.viewport_h.max(120.0);
+        let max_off = (content_h - vh).max(0.0);
+        let off = self.scroll_off.get(key).copied().unwrap_or(0.0).clamp(0.0, max_off);
+        let k = key.to_string();
+        // Each listener closure owns its own copy — `move` closures can't share one String.
+        let k_move = key.to_string();
+        let k_down = key.to_string();
+
+        let area = div().v_flex().w_full().flex_1().relative().overflow_hidden()
+            .on_scroll(cx.listener(move |this: &mut Pkiller, ev: &ScrollEvent, _, cx| {
+                // Sign convention (bisect-proven 2026-12-22): this fork delivers wheel-DOWN
+                // as a NEGATIVE delta, so scrolling down means subtracting. Lines multiplier
+                // ≈ one row height (Windows default = 3 lines/notch → ~120 px/notch).
+                let dy = match &ev.delta {
+                    ScrollDelta::Pixels(p) => f32::from(p.y),
+                    ScrollDelta::Lines(l) => l.y * 40.0,
+                };
+                if dy == 0.0 { return; }
+                let mx = (content_h - vh).max(0.0);
+                let cur = this.scroll_off.get(&k).copied().unwrap_or(0.0);
+                this.scroll_off.insert(k.clone(), (cur - dy).clamp(0.0, mx));
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(move |this: &mut Pkiller, ev: &MouseMoveEvent, _, cx| {
+                let Some((dk, gy, off0)) = this.scroll_drag.clone() else { return; };
+                if dk != k_move { return; }
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    // Released outside the window — self-heal instead of sticking.
+                    this.scroll_drag = None;
+                    cx.notify();
+                    return;
+                }
+                let dy = (f32::from(ev.position.y) - gy) * (content_h / vh.max(1.0));
+                let mx = (content_h - vh).max(0.0);
+                this.scroll_off.insert(k_move.clone(), (off0 + dy).clamp(0.0, mx));
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(move |this: &mut Pkiller, _, _, cx| {
+                if this.scroll_drag.take().is_some() { cx.notify(); }
+            }))
+            .child(div().w_full().mt(px(-off)).child(inner));
+
+        // Custom scrollbar — only when the list actually overflows. Thumb height follows the
+        // visible fraction; position follows the offset fraction. Drag is handled by the
+        // area-level mouse-move listener above (works anywhere over the list, not just on the thumb).
+        if max_off <= 0.0 { return area; }
+        let thumb_h = ((vh / content_h.max(1.0)) * vh).clamp(28.0, vh);
+        let thumb_y = (off / max_off) * (vh - thumb_h);
+        let track = div().absolute().top(px(0.)).bottom(px(0.)).right(px(3.)).w(px(9.))
+            .rounded(px(4.5)).bg(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.05 })
+            .child(
+                div().absolute().top(px(thumb_y)).left(px(1.5)).right(px(1.5)).h(px(thumb_h))
+                    .rounded(px(3.)).bg(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.30 })
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut Pkiller, ev: &MouseDownEvent, _, cx| {
+                        this.scroll_drag = Some((k_down.clone(), f32::from(ev.position.y), this.scroll_off.get(&k_down).copied().unwrap_or(0.0)));
+                        cx.notify();
+                    })),
+            );
+        area.child(track)
+    }
+
+    /// Settings / keyboard-shortcuts card — opened by the gear pinned to the rail bottom.
+    /// The shortcut list mirrors `intercept_keystrokes`; combos are universal (never localized).
+    fn settings_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let scrim = div().absolute().w_full().h_full()
+            .bg(scrim_bg())
+            .flex().justify_center().items_start();
+        let scrim = click(scrim, "settings_scrim", cx.listener(|this: &mut Pkiller, _, _, cx| {
+            this.settings_open = false;
+            cx.notify();
+        }));
+        let rows: [(String, &str); 5] = [
+            (self.t("End selected app(s)"), "Del"),
+            (self.t("Preview selected app"), "Space"),
+            (self.t("Search"), "/"),
+            (self.t("Command palette"), "Ctrl+Shift+P"),
+            (self.t("Close dialogs & overlays"), "Esc"),
+        ];
+        let mut card = div().v_flex().w(px(430.)).rounded(px(12.)).bg(card_bg()).py(px(6.))
+            .child(
+                div().px_3().pt(px(8.)).pb(px(4.))
+                    .child(Label::new(self.t("Keyboard shortcuts")).text_size(px(13.5)).text_color(ink())),
+            );
+        for (action, combo) in rows {
+            card = card.child(
+                div().h(px(30.)).mx_2().px_3().rounded(px(6.))
+                    .flex().items_center().justify_between()
+                    .text_size(px(12.5))
+                    .child(Label::new(action).text_color(ink()))
+                    .child(Label::new(combo).text_size(px(12.)).text_color(accent())),
+            );
+        }
+        // Card swallows clicks so the scrim doesn't dismiss on in-card interaction.
+        let card = click(card, "settings_card", cx.listener(|_this: &mut Pkiller, _, _, cx| {
+            cx.stop_propagation();
+        }));
+        scrim.child(div().pt(px(64.)).child(card))
+    }
+
+    /// Localized stop-confirmation texts — replaces pk-core's verbatim English strings at the
+    /// UI layer (pk-core keeps its ported contract; translation lives here where l10n lives).
+    fn stop_confirmation_texts(&self, targets: &[AppStopTarget], action: StopAction) -> (String, String) {
+        let force = action == StopAction::ForceStop;
+        let question = if targets.len() == 1 {
+            let name = &targets[0].display_name;
+            if force { self.t_fmt("Force stop {0}?", name, "") } else { self.t_fmt("Close {0}?", name, "") }
+        } else {
+            let n = targets.len().to_string();
+            if force { self.t_fmt("Force stop {0} apps?", &n, "") } else { self.t_fmt("Close {0} apps?", &n, "") }
+        };
+        let warning = if force {
+            self.t("This will end the process tree immediately and may lose unsaved work.")
+        } else {
+            self.t("Each app is asked to close normally.")
+        };
+        let names: Vec<&str> = targets.iter().map(|t| t.display_name.as_str()).collect();
+        let affected = self.t_fmt("Apps affected: {0}", &names.join(", "), "");
+        (format!("{} {}", question, warning), affected)
+    }
 
     fn content(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // child() is generic over IntoElement, so the arms need not share one opaque type.
@@ -930,7 +1096,7 @@ impl Pkiller {
             ViewKind::Processes => root = root.child(self.processes_content(cx)),
             ViewKind::Details => root = root.child(self.details_content(cx)),
             ViewKind::Startup => root = root.child(self.startup_content(cx)),
-            ViewKind::Users => root = root.child(self.users_content()),
+            ViewKind::Users => root = root.child(self.users_content(cx)),
             ViewKind::Services => root = root.child(self.services_content(cx)),
         }
         root
@@ -956,7 +1122,10 @@ impl Pkiller {
             .child(div().w(px(104.)).flex().justify_end().child(Label::new(self.t("DISK"))))
             .child(div().w(px(40.)));
 
-        let mut list = div().v_flex().w_full().flex_1().overflow_y_scrollbar();
+        let mut list = div().v_flex().w_full();
+        // Exact rendered height accumulator for the manual scroll clamp (rows 38 px, expanded
+        // children 30 px each × spring progress — matches what layout actually paints).
+        let mut content_h = 0f32;
 
         if self.groups.is_empty() && query.is_empty() {
             list = list.child(
@@ -1076,6 +1245,7 @@ impl Pkiller {
             }));
 
             let mut block = div().v_flex().w_full().child(row);
+            content_h += 38.;
             // Spring-driven expand/collapse: child rows are built whenever motion is in play;
             // the wrapper's height follows spring position (0..1 × n × 30 px) and clips. At
             // rest-closed nothing is built, so the common case costs zero extra layout.
@@ -1084,6 +1254,7 @@ impl Pkiller {
                 None => if expanded { 1.0 } else { 0.0 },
             };
             if prog > 0.001 || expanded {
+                content_h += prog * g.processes.len() as f32 * 30.0;
                 let kids = div().w_full().h(px(prog * g.processes.len() as f32 * 30.0))
                     .overflow_hidden().flex_shrink_0().v_flex();
                 let mut kids = kids;
@@ -1105,7 +1276,7 @@ impl Pkiller {
             list = list.child(block);
         }
 
-        div().v_flex().flex_1().child(header).child(list)
+        div().v_flex().flex_1().child(header).child(self.scroll_area("processes", content_h, list, cx))
     }
 
     /// Sortable header cell (prototype's th): click cycles direction; the active column shows
@@ -1159,16 +1330,18 @@ impl Pkiller {
             .child(div().w(px(104.)).flex().justify_end().child(Label::new(self.t("MEMORY"))))
             .child(div().w(px(104.)).flex().justify_end().child(Label::new(self.t("DISK"))));
 
-        let mut list = div().v_flex().w_full().flex_1().overflow_y_scrollbar();
+        let mut list = div().v_flex().w_full();
+        let mut content_h = 0f32;
 
         if !self.flat.is_empty() && !self.flat.iter().any(|p| details_matches(p, &query, &self.pid_group)) {
             list = list.child(
                 div().p_4().text_size(px(12.5)).text_color(ink_dim())
-                    .child(Label::new(format!("No processes match “{}”.", query))),
+                    .child(Label::new(self.t_fmt("No processes match “{0}”.", &query, ""))),
             );
         }
 
         for p in self.flat.iter().filter(|p| details_matches(p, &query, &self.pid_group)) {
+            content_h += 38.;
             let mem_mb = MetricsAggregator::working_set_mb(p.working_set_bytes);
             let rate_mbs = self.io_rate_pid.get(&p.pid).copied().unwrap_or(0.0) / 1_048_576.0;
             // App icon comes from the owning group (prototype shows the group icon per process).
@@ -1190,7 +1363,7 @@ impl Pkiller {
                     .child(div().flex_1().truncate().text_size(px(12.5)).text_color(ink()).child(Label::new(p.name.clone())))
                     .child(div().w(px(100.)).text_size(px(11.5))
                         .text_color(if p.is_accessible { ink_dim() } else { warning() })
-                        .child(Label::new(if p.is_accessible { "Running" } else { "Elevated" })))
+                        .child(Label::new(self.t(if p.is_accessible { "Running" } else { "Elevated" }))))
                     .child(div().w(px(92.)).flex().justify_end().text_size(px(12.))
                         .text_color(if p.cpu_percent > 25.0 { ink() } else { ink_dim() })
                         .child(Label::new(format!("{:.1}%", p.cpu_percent))))
@@ -1202,7 +1375,7 @@ impl Pkiller {
             );
         }
 
-        div().v_flex().flex_1().child(header).child(list)
+        div().v_flex().flex_1().child(header).child(self.scroll_area("details", content_h, list, cx))
     }
 
     // ---------- Phase 3 tabs: Startup / Users / Services (read-only this increment) ----------
@@ -1217,7 +1390,8 @@ impl Pkiller {
             .child(div().w(px(150.)).flex().justify_end().child(Label::new(self.t("LOCATION"))))
             .child(div().w(px(64.)).flex().justify_end().child(Label::new(self.t("ENABLED"))));
 
-        let mut list = div().v_flex().w_full().flex_1().overflow_y_scrollbar();
+        let mut list = div().v_flex().w_full();
+        let mut content_h = 0f32;
         match &self.startup {
             None => list = list.child(
                 div().p_4().text_size(px(12.5)).text_color(ink_dim())
@@ -1233,13 +1407,14 @@ impl Pkiller {
                     list = list.child(
                         div().p_4().text_size(px(12.5)).text_color(ink_dim())
                             .child(Label::new(if query.is_empty() {
-                                "No startup entries found.".to_string()
+                                self.t("No startup entries found.")
                             } else {
-                                format!("No startup entries match “{}”.", query)
+                                self.t_fmt("No startup entries match “{0}”.", &query, "")
                             })),
                     );
                 }
                 for e in filtered {
+                    content_h += 38.;
                     // Prototype's .switch: 38×22 pill, 16px knob, accent when on. Toggling is
                     // instant + reversible (StartupApproved write) — no dialog, status-bar
                     // feedback like the prototype's toast. Folder entries can't be mapped to a
@@ -1266,15 +1441,15 @@ impl Pkiller {
                                 let target = !on;
                                 match pk_win::startup::set_startup_enabled(&ename, target) {
                                     Ok(()) => {
-                                        this.status_note = Some(format!(
-                                            "{} {} at startup.",
-                                            ename,
-                                            if target { "Enabled" } else { "Disabled" }
-                                        ));
+                                        this.status_note = Some(if target {
+                                            this.t_fmt("Enabled {0} at startup.", &ename, "")
+                                        } else {
+                                            this.t_fmt("Disabled {0} at startup.", &ename, "")
+                                        });
                                         this.refresh_startup(window, cx);
                                     }
                                     Err(err) => {
-                                        this.status_note = Some(format!("Could not toggle {}: {}", ename, err));
+                                        this.status_note = Some(this.t_fmt("Could not toggle {0}: {1}", &ename, &err.to_string()));
                                     }
                                 }
                                 cx.notify();
@@ -1287,7 +1462,7 @@ impl Pkiller {
                             .child(div().flex_1().truncate().text_size(px(11.5)).text_color(ink_dim())
                                 .child(Label::new(e.command.clone())))
                             .child(div().w(px(150.)).flex().justify_end().text_size(px(11.5))
-                                .text_color(ink_faint()).child(Label::new(e.location.clone())))
+                                .text_color(ink_faint()).child(Label::new(self.t(&e.location))))
                             .child(div().w(px(64.)).h_full().flex().items_center().justify_end()
                                 .child(toggle_el)),
                     );
@@ -1295,10 +1470,10 @@ impl Pkiller {
             }
         }
 
-        div().v_flex().flex_1().child(header).child(list)
+        div().v_flex().flex_1().child(header).child(self.scroll_area("startup", content_h, list, cx))
     }
 
-    fn users_content(&self) -> impl IntoElement {
+    fn users_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // Per-session totals from the live snapshot (CPU normalized to machine capacity, capped
         // at 100 like the prototype).
         let mut cpu_by: HashMap<u32, f64> = HashMap::new();
@@ -1317,7 +1492,8 @@ impl Pkiller {
             .child(div().w(px(92.)).flex().justify_end().child(Label::new(self.t("CPU"))))
             .child(div().w(px(104.)).flex().justify_end().child(Label::new(self.t("MEMORY"))));
 
-        let mut list = div().v_flex().w_full().flex_1().overflow_y_scrollbar();
+        let mut list = div().v_flex().w_full();
+        let mut content_h = 0f32;
         match &self.sessions {
             None => list = list.child(
                 div().p_4().text_size(px(12.5)).text_color(ink_dim())
@@ -1330,8 +1506,9 @@ impl Pkiller {
                     cpu_by.get(&(b.session_id)).partial_cmp(&cpu_by.get(&(a.session_id))).unwrap_or(std::cmp::Ordering::Equal)
                 });
                 for s in ordered {
+                    content_h += 38.;
                     let active = s.state == "Active";
-                    let user = if s.user_name.is_empty() { "(no user)".to_string() } else { s.user_name.clone() };
+                    let user = if s.user_name.is_empty() { self.t("(no user)") } else { s.user_name.clone() };
                     let cpu = cpu_by.get(&s.session_id).copied().unwrap_or(0.0).min(100.0);
                     let mem_mb = MetricsAggregator::working_set_mb(*mem_by.get(&s.session_id).unwrap_or(&0));
                     // Status dot is a painted fixed-size chip → h_full wrapper (cross-axis rule).
@@ -1339,7 +1516,7 @@ impl Pkiller {
                         .bg(if active { rgb(0x30d158) } else { Rgba { r: 0.55, g: 0.55, b: 0.60, a: 1.0 } });
                     let status_cell = div().w(px(110.)).flex().items_center().gap_2()
                         .child(div().h_full().flex().items_center().child(dot))
-                        .child(Label::new(s.state.clone()));
+                        .child(Label::new(self.t(&s.state)));
 
                     list = list.child(
                         div().h(px(38.)).w_full().flex().items_center().gap_2().px(px(14.))
@@ -1359,7 +1536,7 @@ impl Pkiller {
             }
         }
 
-        div().v_flex().flex_1().child(header).child(list)
+        div().v_flex().flex_1().child(header).child(self.scroll_area("users", content_h, list, cx))
     }
 
     fn services_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1375,7 +1552,8 @@ impl Pkiller {
             .child(div().w(px(110.)).child(Label::new(self.t("START TYPE"))))
             .child(div().w(px(84.)).flex().justify_end().child(Label::new("")));
 
-        let mut list = div().v_flex().w_full().flex_1().overflow_y_scrollbar();
+        let mut list = div().v_flex().w_full();
+        let mut content_h = 0f32;
         match &self.services {
             None => list = list.child(
                 div().p_4().text_size(px(12.5)).text_color(ink_dim())
@@ -1391,18 +1569,19 @@ impl Pkiller {
                     list = list.child(
                         div().p_4().text_size(px(12.5)).text_color(ink_dim())
                             .child(Label::new(if query.is_empty() {
-                                "No services found.".to_string()
+                                self.t("No services found.")
                             } else {
-                                format!("No services match “{}”.", query)
+                                self.t_fmt("No services match “{0}”.", &query, "")
                             })),
                     );
                 }
                 for s in filtered {
+                    content_h += 38.;
                     let dot = div().w(px(8.)).h(px(8.)).rounded(px(4.))
                         .bg(if s.running { rgb(0x30d158) } else { Rgba { r: 0.55, g: 0.55, b: 0.60, a: 1.0 } });
                     let status_cell = div().w(px(110.)).flex().items_center().gap_2()
                         .child(div().h_full().flex().items_center().child(dot))
-                        .child(Label::new(if s.running { "Running" } else { "Stopped" }));
+                        .child(Label::new(self.t(if s.running { "Running" } else { "Stopped" })));
 
                     // Actions (prototype): running → danger Stop behind the confirm dialog;
                     // stopped → Start, instant + additive. Unelevated failures surface honestly
@@ -1429,8 +1608,8 @@ impl Pkiller {
                         click(btn, format!("svc_start_{}", sname),
                             cx.listener(move |this: &mut Pkiller, _, window, cx| {
                                 match pk_win::services::start_service(&sname) {
-                                    Ok(()) => this.status_note = Some(format!("Started {}.", sname)),
-                                    Err(e) => this.status_note = Some(format!("Could not start {}: {}", sname, e)),
+                                    Ok(()) => this.status_note = Some(this.t_fmt("Started {0}.", &sname, "")),
+                                    Err(e) => this.status_note = Some(this.t_fmt("Could not start {0}: {1}", &sname, &e.to_string())),
                                 }
                                 this.refresh_services(window, cx);
                                 cx.notify();
@@ -1448,7 +1627,7 @@ impl Pkiller {
                                 .text_color(ink_faint())
                                 .child(Label::new(if s.pid > 0 { s.pid.to_string() } else { "—".to_string() })))
                             .child(div().w(px(110.)).text_size(px(12.)).text_color(ink_dim())
-                                .child(Label::new(s.start_type.clone())))
+                                .child(Label::new(self.t(&s.start_type))))
                             .child(div().w(px(84.)).h_full().flex().items_center().justify_end()
                                 .child(action)),
                     );
@@ -1456,7 +1635,7 @@ impl Pkiller {
             }
         }
 
-        div().v_flex().flex_1().child(header).child(list)
+        div().v_flex().flex_1().child(header).child(self.scroll_area("services", content_h, list, cx))
     }
 
     /// Current search box value, lowercased+trimmed ("" = no filter).
@@ -1497,7 +1676,7 @@ impl Pkiller {
             .bg(if force { danger() } else { accent() })
             .flex().items_center()
             .text_size(px(12.5)).text_color(white())
-            .child(Label::new(if force { "Force stop" } else { "Close all" }));
+            .child(Label::new(self.t(if force { "Force stop" } else { "Close all" })));
         let ok_btn = click(ok_btn, "dlg_ok", cx.listener(|this: &mut Pkiller, _, _, cx| {
             this.execute_pending();
             cx.notify();
@@ -1527,9 +1706,9 @@ impl Pkiller {
     /// Service-stop confirmation — same acrylic card pattern as the process dialog, prototype
     /// copy verbatim: title `Stop service "X"?`, dependent-service warning, danger OK.
     fn op_dialog(&self, name: &str, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = format!("Stop service “{}”? ", name);
+        let title = self.t_fmt("Stop service “{0}”?", name, "");
         let body_text =
-            "Dependent services may not start correctly until it is restarted.".to_string();
+            self.t("Dependent services may not start correctly until it is restarted.");
 
         // scrim click cancels
         let scrim = div().absolute().w_full().h_full()
@@ -2126,18 +2305,29 @@ impl Render for Pkiller {
         // content size, so a basis-0 column still expands to the widest row's max-content and
         // pushes right-aligned columns (ENABLED / ACTIONS) past the window edge. Rail = 72 + 1 border.
         let content_w = (f32::from(window.bounds().size.width) - 73.0).max(240.0);
+        // Manual-scroll viewport: fixed chrome is title 34 + command bar 54 + list header 34
+        // + status bar 32; everything else in the list area is scrollable content.
+        self.viewport_h = (f32::from(window.bounds().size.height) - 154.0).max(120.0);
         let mut body = div().v_flex().size_full().bg(base_bg())
             .child(self.title_bar())
             .child(
                 div().h_flex().flex_1()
                     .child(self.rail(cx))
                     .child(
-                        div().v_flex().flex_1().w(px(content_w))
+                        // h_full: the h_flex row does not stretch this column on its own —
+                        // without an explicit height the column is content-sized, so short
+                        // tabs (Users) float mid-window and no list ever overflows (wheel
+                        // scroll + scrollbar die with it). Probe-verified 2026-12-22.
+                        div().v_flex().flex_1().h_full().w(px(content_w))
                             .child(self.command_bar(cx))
                             .child(self.content(cx))
                             .child(self.status_bar()),
                     ),
             );
+
+        // Settings gear: body-level absolute, bottom-left of the rail (user request).
+        self.gear_top = (f32::from(window.bounds().size.height) - 62.0).max(0.0);
+        body = body.child(self.gear_button(cx));
 
         if let Some(ps) = self.pending_stop.as_ref() {
             body = body.child(self.stop_dialog(ps, cx));
@@ -2159,6 +2349,9 @@ impl Render for Pkiller {
         }
         if self.lang_picker_open {
             body = body.child(self.lang_picker_overlay(cx));
+        }
+        if self.settings_open {
+            body = body.child(self.settings_overlay(cx));
         }
         self.last_render_us = render_t0.elapsed().as_secs_f64() * 1_000_000.0;
         body
@@ -2240,8 +2433,21 @@ fn main() {
                             cx.notify();
                             return;
                         }
+                        if this.settings_open && k == "escape" {
+                            this.settings_open = false;
+                            cx.notify();
+                            return;
+                        }
                         if typing {
                             return; // text fields consume their own keys
+                        }
+                        // "/" focuses search — promised in the README but missing until now
+                        // (user report 2026-12-22). gpui may name the key "slash" or "/".
+                        if k == "/" || k == "slash" {
+                            if let Some(st) = &this.search_input {
+                                cx.focus_view(st, window);
+                            }
+                            return;
                         }
                         if k == "delete"
                             && !this.selected.is_empty()

@@ -34,9 +34,20 @@ Machine: 32 logical processors, Windows 11, session-scoped list of ~148 processe
 - **Motion**: critically-damped spring expand/collapse (gated by the Windows reduced-motion setting), Mica backdrop, window size/position memory with jitter guards.
 - **Safety contract**: PID-reuse revalidation before every stop, no automatic elevation, confirmations for force-stop/batch/service-stop, other-session processes hidden, core processes excluded, CPU normalized 0–100 %.
 
-## Install (v1.1)
+## Screenshots
 
-Download **PKiller-v1.1.0-win64.zip** from this repository's Releases page, extract it anywhere (e.g., `%LOCALAPPDATA%\Programs\PKiller`), and run `PKiller.exe`. No admin rights, no services, no installer ceremony — uninstall is deleting the folder.
+| Processes | Details | Startup |
+|---|---|---|
+| ![Processes view](screenshots/processes.png) | ![Details view](screenshots/details.png) | ![Startup view](screenshots/startup.png) |
+
+## Install (v1.2)
+
+Two ways to install, both per-user with **no admin rights**:
+
+- **Installer**: `PKiller-Setup-v1.2.0-win64.exe` — installs to `%LOCALAPPDATA%\Programs\PKiller`, adds a Start-menu shortcut, uninstall via Windows Settings.
+- **Portable**: `PKiller-v1.2.0-win64.zip` — extract anywhere and run `PKiller.exe`; uninstall is deleting the folder.
+
+No services, no elevation, no ceremony either way.
 
 ## Build from source
 
@@ -60,7 +71,7 @@ Threading model (never-wait discipline): a 1 Hz background task owns the snapsho
 
 ## Distribution & release
 
-- **v1.1 ships as a portable archive** (`PKiller-v1.1.0-win64.zip`, Release asset): extract and run, no admin rights. A code-signed installer is a future candidate.
+- **v1.2 ships two Release assets**: an unsigned per-user installer (`PKiller-Setup-v1.2.0-win64.exe`, Inno Setup) and a portable archive (`PKiller-v1.2.0-win64.zip`). A code-signed installer is a future candidate.
 - MSIX/winget are future candidates.
 - Release hygiene in place: `rust/target/` ignored, no credentials in repo, deploy keys live outside the tree.
 
