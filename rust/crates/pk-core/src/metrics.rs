@@ -18,6 +18,7 @@ impl MetricsAggregator {
         let mut working_set_bytes = 0i64;
         let mut read_bytes = 0i64;
         let mut write_bytes = 0i64;
+        let mut private_bytes = 0i64;
         let mut has_closeable_window = false;
         let mut is_accessible = true;
         let mut can_terminate = true;
@@ -29,6 +30,7 @@ impl MetricsAggregator {
             working_set_bytes = working_set_bytes.saturating_add(process.working_set_bytes);
             read_bytes = read_bytes.saturating_add(process.read_bytes);
             write_bytes = write_bytes.saturating_add(process.write_bytes);
+            private_bytes = private_bytes.saturating_add(process.private_bytes);
             has_closeable_window |= process.has_main_window;
             is_accessible &= process.is_accessible;
             can_terminate &= process.can_terminate;
@@ -43,6 +45,7 @@ impl MetricsAggregator {
             working_set_bytes,
             read_bytes,
             write_bytes,
+            private_bytes,
             has_closeable_window,
             is_accessible,
             can_terminate,

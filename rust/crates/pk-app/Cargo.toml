@@ -16,5 +16,7 @@ gpui-kit = "=1.0.0"
 gpui-component = "=1.0.0"
 # Raw HWND access for the taskbar icon (WM_SETICON); version matches gpui's own dep.
 raw-window-handle = "0.6"
+# Real bend-and-frost glass backdrop engine (MIT, standalone crate; pinned git dependency)
+rf-glass = { git = "https://github.com/gelenmedya/rustyfiles", package = "rf-glass", rev = "9c607393640c4d2b1b9bb69d787d5ebfc01badec" }
 # Locale JSON parsing (Phase 3 locales); already in the tree via gpui — no new transitive deps.
 serde_json = "1"

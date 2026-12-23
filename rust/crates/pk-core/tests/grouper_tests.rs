@@ -26,6 +26,7 @@ fn fixture_process(
         session_id,
         start_time_ticks: BASE_TICKS + i64::from(pid) * 10_000_000,
         working_set_bytes: 0,
+            private_bytes: 0,
         kernel_time_ticks: 0,
         user_time_ticks: 0,
         cpu_percent: 0.0,

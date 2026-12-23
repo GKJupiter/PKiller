@@ -36,6 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub mod icon;
+pub mod perf;
 pub mod prefs;
 pub mod preview;
 pub mod services;
@@ -193,6 +194,7 @@ impl SnapshotSource {
         };
 
         let mut working_set_bytes = 0i64;
+        let mut private_bytes = 0i64;
         let mut working_set_available = false;
         let mut start_time_ticks = i64::MIN; // unknown-start sentinel (C# DateTimeOffset.MinValue)
         let mut kernel_ticks = 0i64;
@@ -246,6 +248,7 @@ impl SnapshotSource {
                 .is_ok()
                 {
                     working_set_bytes = pmc.WorkingSetSize as i64;
+                    private_bytes = pmc.PagefileUsage as i64;
                     working_set_available = true;
                 }
 
@@ -265,6 +268,7 @@ impl SnapshotSource {
             session_id,
             start_time_ticks,
             working_set_bytes,
+            private_bytes,
             kernel_time_ticks: kernel_ticks,
             user_time_ticks: user_ticks,
             cpu_percent: 0.0, // filled by CpuSampler on the next tick

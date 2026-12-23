@@ -16,6 +16,9 @@ windows = { version = "0.62", features = [
     "Win32_System_RemoteDesktop",
     "Win32_System_Registry",
     "Win32_System_Services",
+    "Win32_System_Performance",      # PDH: disk % + GPU adapter memory (Performance tab)
+    "Win32_NetworkManagement_IpHelper", # GetIfTable2: system-wide octet counters
+    "Win32_NetworkManagement_Ndis",    # MIB_IF_TABLE2/ROW2 types live behind this gate
     "Win32_Security", # RegCreateKeyExW (StartupApproved create-or-open) takes a SECURITY_ATTRIBUTES ptr
     "Win32_UI_WindowsAndMessaging",
 ] }

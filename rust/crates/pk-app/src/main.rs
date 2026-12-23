@@ -9,7 +9,13 @@
 //! Deferred to increment 2 (tracked in PKiller-PLAN.md): virtualized list (v_virtual_list),
 //! search input, spring motion + number tweening, window-size memory, rail icons.
 
+// No console window: PKiller is a GUI app — a cmd/conhost window on launch reads as
+// "unsecure" to users and serves no purpose (all diagnostics go through the session log).
+#![windows_subsystem = "windows"]
+#![recursion_limit = "512"]  // gpui derive macros + #[test] expansion in the bin test target
+
 extern crate gpui_kit as gpui;
+use std::os::windows::process::CommandExt;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::borrow::Cow;
@@ -23,6 +29,27 @@ use gpui_kit::component::{Icon, Theme, ThemeMode, TitleBar};
 use pk_core::model::{AppGroup, AppStopTarget, ProcessInfo, ServiceInfo, StartupEntry, StopAction, UserSession};
 use pk_core::{CpuSampler, MetricsAggregator, ProcessListPresenter, SortDirection, SortMetric, SortOrder, StopPlanner};
 use pk_win::SnapshotSource;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::ffi::c_void;
+
+// ---------- window style control (suggestion 7: always-on-top + opacity) ----------
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetWindowPos(hwnd: *mut c_void, insert_after: *mut c_void, x: i32, y: i32, cx: i32, cy: i32, u_flags: u32) -> i32;
+    fn GetWindowLongPtrW(hwnd: *mut c_void, idx: i32) -> isize;
+    fn SetWindowLongPtrW(hwnd: *mut c_void, idx: i32, value: isize) -> isize;
+    fn SetLayeredWindowAttributes(hwnd: *mut c_void, key: u32, alpha: u8, flags: u32) -> i32;
+}
+const GWL_EXSTYLE: i32 = -20;
+const WS_EX_LAYERED: isize = 0x0008_0000;
+const LWA_ALPHA: u32 = 0x02;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOACTIVATE: u32 = 0x0010;
+/// Opacity slider range + track width (the bar is centered in the 430px settings card,
+/// so its absolute left edge is deterministic: (win_w - 430)/2 + 105).
+const OPACITY_MIN: f32 = 40.0;
+const OPACITY_TRACK_W: f32 = 220.0;
 
 // ---------- palette (UI plan §3.1 — dark Mica theme) ----------
 fn accent() -> Rgba { rgb(0x0a84ff) }
@@ -39,6 +66,29 @@ fn accent_soft() -> Rgba { Rgba { r: 0.04, g: 0.52, b: 1.0, a: 0.16 } }
 fn danger_soft() -> Rgba { Rgba { r: 1.0, g: 0.27, b: 0.23, a: 0.14 } }
 fn scrim_bg() -> Rgba { Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.38 } }
 fn card_bg() -> Rgba { Rgba { r: 0.16, g: 0.16, b: 0.19, a: 0.94 } }
+
+/// Liquid Glass edge: floating cards get a hairline rim so the material reads as glass.
+fn card_rim() -> Rgba { Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.16 } }
+
+/// Window backdrop follows the Background slider: below-solid alpha needs true transparency
+/// (desktop shows through); at/above it, Mica gives the classic dark depth.
+fn appearance_for_bg(bg: f32) -> WindowBackgroundAppearance {
+    if bg >= 95.0 { WindowBackgroundAppearance::MicaBackdrop } else { WindowBackgroundAppearance::Transparent }
+}
+
+/// Probe/support hook: with PK_GLASS_DEBUG=1 the glass state machine appends transitions to
+/// %TEMP%\pk-glass-state.txt. Silent otherwise; never panics.
+fn glass_dbg(event: &str, why: &str) {
+    if std::env::var_os("PK_GLASS_DEBUG").is_none() { return; }
+    let Some(dir) = std::env::var_os("TEMP") else { return };
+    use std::io::Write;
+    let path = std::path::Path::new(&dir).join("pk-glass-state.txt");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs()).unwrap_or(0);
+        let _ = writeln!(f, "{secs} {event} {why}");
+    }
+}
 /// Near-solid dark base (UI plan §4 "near-solid content"). Mica's tint follows the system
 /// theme/wallpaper — on a light-mode system it renders LIGHT and washes out the dark UI, so
 /// the root carries its own dark base; a hint of backdrop still shows through at 4% alpha.
@@ -58,6 +108,23 @@ fn click(
     let ix = el.interactivity();
     ix.element_id = Some(id.into());
     ix.on_click(f);
+    el
+}
+
+/// click() plus a right/middle-button listener. gpui dispatches aux clicks to a separate
+/// listener set (interactivity.rs: on_click only ever fires for MouseButton::Left), so the
+/// context-menu trigger must register here — verified in the fork source, probe-proven.
+fn click_aux(
+    el: Div,
+    id: impl Into<ElementId>,
+    f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    g: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let mut el = el;
+    let ix = el.interactivity();
+    ix.element_id = Some(id.into());
+    ix.on_click(f);
+    ix.on_aux_click(g);
     el
 }
 
@@ -144,6 +211,11 @@ impl L10n {
     fn t_fmt(&self, key: &str, a: &str, b: &str) -> String {
         self.t(key).replace("{0}", a).replace("{1}", b)
     }
+
+    /// Three-part template substitution (totals line and friends).
+    fn t_fmt3(&self, key: &str, a: &str, b: &str, c: &str) -> String {
+        self.t(key).replace("{0}", a).replace("{1}", b).replace("{2}", c)
+    }
 }
 
 fn lang_file_path() -> Option<std::path::PathBuf> {
@@ -179,6 +251,286 @@ fn persist_lang(lang: &str) {
     }
 }
 
+// ---------- layout/theme prefs (layout.json — hand-rolled like window.txt, serde_json for I/O) ----------
+fn layout_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|d| std::path::Path::new(&d).join("Prkiller").join("layout.json"))
+}
+
+/// Theme choice: "dark" (default) or "glass". Glass rendering arrives in a future update;
+/// the choice persists now so the UI never forgets it. Corrupt/missing file → dark.
+fn load_theme() -> String {
+    let Some(path) = layout_path() else { return "dark".to_string() };
+    let Ok(text) = std::fs::read_to_string(path) else { return "dark".to_string() };
+    serde_json::from_str::<serde_json::Value>(&text).ok()
+        .and_then(|v| v.get("theme").and_then(|t| t.as_str()).map(|s| s.to_string()))
+        .filter(|s| s == "dark" || s == "glass")
+        .unwrap_or_else(|| "dark".to_string())
+}
+
+/// Row context-menu state (right-click): target snapshot + cursor position, so the overlay
+/// never borrows from `groups` during render.
+struct CtxMenu { key: String, name: String, path: Option<String>, x: f32, y: f32 }
+
+/// Percent-encode for the "Search online" URL (keeps alphanumerics and -_.~ literal).
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// Performance-tab sub-views — mirrors Task Manager's per-component pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PerfMetric { Cpu, Memory, Disk, Network, Gpu }
+
+impl PerfMetric {
+    const ALL: [PerfMetric; 5] = [
+        PerfMetric::Cpu, PerfMetric::Memory, PerfMetric::Disk, PerfMetric::Network, PerfMetric::Gpu,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            PerfMetric::Cpu => "CPU",
+            PerfMetric::Memory => "Memory",
+            PerfMetric::Disk => "Disk",
+            PerfMetric::Network => "Network",
+            PerfMetric::Gpu => "GPU",
+        }
+    }
+
+    fn from_label(s: &str) -> PerfMetric {
+        Self::ALL.iter().copied().find(|m| m.label() == s).unwrap_or(Self::Cpu)
+    }
+}
+
+fn load_perf_view() -> PerfMetric {
+    let Some(path) = layout_path() else { return PerfMetric::Cpu };
+    let Ok(text) = std::fs::read_to_string(path) else { return PerfMetric::Cpu };
+    serde_json::from_str::<serde_json::Value>(&text).ok()
+        .and_then(|v| v.get("perf_view").and_then(|t| t.as_str()).map(|s| s.to_string()))
+        .map(|s| PerfMetric::from_label(&s))
+        .unwrap_or(PerfMetric::Cpu)
+}
+
+fn save_perf_view(m: PerfMetric) {
+    let Some(path) = layout_path() else { return };
+    let mut v = std::fs::read_to_string(&path).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    v["perf_view"] = serde_json::json!(m.label());
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
+/// Active column-header drag: resize or reorder. `moved` accumulates |dx| so a plain click
+/// (sort toggle) is never confused with a drag that happens to end on the same header.
+struct ColDrag { key: String, resize: bool, start_x: f32, start_w: f32, last_x: f32, moved: f32 }
+
+/// Active rail-tab drag (reorder); `moved` distinguishes it from a view-switch click.
+struct TabDrag { key: String, last_y: f32, moved: f32 }
+
+const DEFAULT_COL_ORDER: [&str; 7] = ["PROCS", "CPU", "MEMORY", "DISK", "READ", "WRITE", "COMMIT"];
+const DEFAULT_TAB_ORDER: [&str; 6] = ["Processes", "Details", "Startup", "Users", "Services", "Performance"];
+
+/// Column order + widths from layout.json; unknown/missing entries fall back to defaults.
+fn load_col_prefs() -> (Vec<String>, HashMap<String, f32>) {
+    let mut order: Vec<String> = Vec::new();
+    let mut widths: HashMap<String, f32> = DEFAULT_COL_ORDER.iter()
+        // Tightened resource columns (2026-12-23): names were getting squeezed — the fixed
+        // columns used to total 616px; now 480px, so NAME (flex_1) gains ~136px. All stay
+        // above the 56px resize clamp and still fit their widest values ("100.0%", "12.4 MB/s").
+        .map(|k| (k.to_string(), match *k {
+            "PROCS" => 56.0, "CPU" => 62.0, "MEMORY" => 84.0, "DISK" => 72.0,
+            "READ" => 66.0, "WRITE" => 66.0, "COMMIT" => 74.0, _ => 104.0,
+        }))
+        .collect();
+    if let Some(path) = layout_path() {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(arr) = v.get("col_order").and_then(|a| a.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            if DEFAULT_COL_ORDER.contains(&s) && !order.iter().any(|x| x == s) {
+                                order.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+                if let Some(obj) = v.get("col_widths").and_then(|o| o.as_object()) {
+                    for (k, val) in obj {
+                        if DEFAULT_COL_ORDER.contains(&k.as_str()) {
+                            if let Some(f) = val.as_f64() {
+                                widths.insert(k.clone(), (f as f32).clamp(56.0, 320.0));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for d in DEFAULT_COL_ORDER {
+        if !order.iter().any(|x| x == d) { order.push(d.to_string()); }
+    }
+    (order, widths)
+}
+
+fn load_col_hidden() -> HashSet<String> {
+    let Some(path) = layout_path() else { return HashSet::new() };
+    let Ok(text) = std::fs::read_to_string(path) else { return HashSet::new() };
+    serde_json::from_str::<serde_json::Value>(&text).ok()
+        .and_then(|v| v.get("col_hidden").and_then(|a| a.as_array()).cloned())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str())
+            .filter(|s| DEFAULT_COL_ORDER.contains(s))
+            .map(|s| s.to_string()).collect())
+        .unwrap_or_default()
+}
+
+fn save_col_hidden(hidden: &HashSet<String>) {
+    let Some(path) = layout_path() else { return };
+    let mut v = std::fs::read_to_string(&path).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    v["col_hidden"] = serde_json::json!(hidden.iter().collect::<Vec<_>>());
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
+fn save_col_prefs(order: &[String], widths: &HashMap<String, f32>) {
+    let Some(path) = layout_path() else { return };
+    let mut v = std::fs::read_to_string(&path).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    v["col_order"] = serde_json::json!(order);
+    let wmap: serde_json::Map<String, serde_json::Value> = widths.iter()
+        .map(|(k, w)| (k.clone(), serde_json::json!(w))).collect();
+    v["col_widths"] = serde_json::Value::Object(wmap);
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
+/// Glass look params (frost/tint/refraction/saturation, 0-100) from layout.json;
+/// defaults = the engine's shipped look.
+fn load_look() -> [f32; 4] {
+    let dflt = [52.0f32, 50.0, 67.0, 62.0];
+    let Some(path) = layout_path() else { return dflt };
+    let Ok(text) = std::fs::read_to_string(path) else { return dflt };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return dflt };
+    let mut out = dflt;
+    for (i, key) in ["look_frost", "look_tint", "look_refraction", "look_saturation"].iter().enumerate() {
+        if let Some(f) = v.get(*key).and_then(|a| a.as_f64()) {
+            out[i] = (f as f32).clamp(0.0, 100.0);
+        }
+    }
+    out
+}
+
+fn save_look(look: &[f32; 4]) {
+    let Some(path) = layout_path() else { return };
+    let mut v = std::fs::read_to_string(&path).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    for (i, key) in ["look_frost", "look_tint", "look_refraction", "look_saturation"].iter().enumerate() {
+        v[*key] = serde_json::json!(look[i]);
+    }
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
+fn load_tab_order() -> Vec<String> {
+    let mut order: Vec<String> = Vec::new();
+    if let Some(path) = layout_path() {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(arr) = v.get("tab_order").and_then(|a| a.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            if DEFAULT_TAB_ORDER.contains(&s) && !order.iter().any(|x| x == s) {
+                                order.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for d in DEFAULT_TAB_ORDER {
+        if !order.iter().any(|x| x == d) { order.push(d.to_string()); }
+    }
+    order
+}
+
+fn save_tab_order(order: &[String]) {
+    let Some(path) = layout_path() else { return };
+    let mut v = std::fs::read_to_string(&path).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    v["tab_order"] = serde_json::json!(order);
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
+/// Merge-write one key into layout.json (future keys — column/tab order — survive).
+fn save_theme(theme: &str) {
+    let Some(path) = layout_path() else { return };
+    let mut v = std::fs::read_to_string(&path).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    v["theme"] = serde_json::json!(theme);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
+/// Suggestion 5 persistence: Details hierarchy mode.
+fn load_details_tree() -> bool {
+    let Some(path) = layout_path() else { return false };
+    let Ok(text) = std::fs::read_to_string(path) else { return false };
+    serde_json::from_str::<serde_json::Value>(&text).ok()
+        .and_then(|v| v.get("details_tree").and_then(|a| a.as_bool()))
+        .unwrap_or(false)
+}
+
+fn save_details_tree(on: bool) {
+    let Some(path) = layout_path() else { return };
+    let mut v = std::fs::read_to_string(&path).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    v["details_tree"] = serde_json::json!(on);
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
+/// Suggestion 7 persistence: always-on-top + opacity in layout.json.
+fn load_win_style() -> (bool, f32, f32) {
+    // Background-slider default preserves each theme's current look: glass stays translucent.
+    let bg_dflt = if load_theme() == "glass" { 35.0 } else { 96.0 };
+    let Some(path) = layout_path() else { return (false, 100.0, bg_dflt) };
+    let Ok(text) = std::fs::read_to_string(path) else { return (false, 100.0, bg_dflt) };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return (false, 100.0, bg_dflt) };
+    let aot = v.get("aot").and_then(|a| a.as_bool()).unwrap_or(false);
+    let op = v.get("opacity").and_then(|a| a.as_f64()).unwrap_or(100.0) as f32;
+    let bg = v.get("bg_opacity").and_then(|a| a.as_f64()).unwrap_or(bg_dflt as f64) as f32;
+    (aot, op.clamp(OPACITY_MIN, 100.0), bg.clamp(0.0, 100.0))
+}
+
+fn save_win_style(aot: bool, opacity_pct: f32, bg_opacity: f32) {
+    let Some(path) = layout_path() else { return };
+    let mut v = std::fs::read_to_string(&path).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    v["aot"] = serde_json::json!(aot);
+    v["opacity"] = serde_json::json!(opacity_pct);
+    v["bg_opacity"] = serde_json::json!(bg_opacity);
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
 /// Asset source wrapper: serves the embedded PKiller mark, delegates everything else
 /// (kit's bundled lucide icons etc.) to gpui-kit's default source. Needed because gpui
 /// paints SVG elements as monochrome masks — full-color art must go through raster images.
@@ -198,6 +550,7 @@ impl AssetSource for AppAssets {
 }
 const SVG_PAUSE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><line x1="9" y1="6" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="18"/></svg>"##;
 const SVG_PLAY: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="7,5 19,12 7,19"/></svg>"##;
+const SVG_GAUGE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>"##;
 const SVG_POWER: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/><line x1="12" y1="2.5" x2="12" y2="11"/></svg>"##;
 
 /// App-icon background — mirrors the prototype's hueOf(): h*31+char hash → hue, hsl(hue,42%,46%).
@@ -223,6 +576,13 @@ fn hsl_to_rgb(h_deg: f32, s: f32, l: f32) -> Rgba {
     Rgba { r: r1 + m, g: g1 + m, b: b1 + m, a: 1.0 }
 }
 
+/// Green heat ramp for usage cells: higher percent → deeper green (alpha ramp over the dark
+/// base). 0% stays a faint tint; 100% is a solid saturated chip.
+fn heat_bg(pct: f64) -> Rgba {
+    let a = 0.06 + (pct.clamp(0.0, 100.0) / 100.0) * 0.40;
+    Rgba { r: 0.13, g: 0.78, b: 0.42, a: a as f32 }
+}
+
 /// UI-side search filter — mirrors pk-core's present() predicate so typing filters instantly
 /// without round-tripping the tick pipeline. `q` must already be lowercased+trimmed.
 fn matches_search(g: &AppGroup, q: &str) -> bool {
@@ -234,6 +594,7 @@ fn matches_search(g: &AppGroup, q: &str) -> bool {
 }
 
 /// Details-tab filter: process name, PID string, or owning group name (prototype parity).
+
 fn details_matches(p: &ProcessInfo, q: &str, pid_group: &HashMap<i32, String>) -> bool {
     if q.is_empty() {
         return true;
@@ -284,16 +645,22 @@ fn save_window_bounds(b: Bounds<Pixels>) {
 
 // ---------- views ----------
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ViewKind { Processes, Details, Startup, Users, Services }
+enum ViewKind { Processes, Details, Startup, Users, Services, Performance }
 
 impl ViewKind {
-    const ALL: [ViewKind; 5] = [
+    const ALL: [ViewKind; 6] = [
         ViewKind::Processes,
         ViewKind::Details,
         ViewKind::Startup,
         ViewKind::Users,
         ViewKind::Services,
+        ViewKind::Performance,
     ];
+
+    /// Persisted tab order stores labels; resolve back to variants (unknown → Processes).
+    fn from_label(s: &str) -> ViewKind {
+        Self::ALL.iter().copied().find(|v| v.label() == s).unwrap_or(Self::Processes)
+    }
 
     fn label(self) -> &'static str {
         match self {
@@ -302,6 +669,7 @@ impl ViewKind {
             ViewKind::Startup => "Startup",
             ViewKind::Users => "Users",
             ViewKind::Services => "Services",
+            ViewKind::Performance => "Performance",
         }
     }
 }
@@ -353,6 +721,11 @@ pub struct Pkiller {
     /// Display-only per-group IO rate (bytes/sec), computed from cumulative deltas in the tick.
     io_rate: HashMap<String, f64>,
     prev_io: HashMap<String, u64>,
+    /// Per-group disk read/write split rates (bytes/sec) + their cumulative trackers.
+    io_read_rate: HashMap<String, f64>,
+    io_write_rate: HashMap<String, f64>,
+    prev_io_read: HashMap<String, u64>,
+    prev_io_write: HashMap<String, u64>,
     /// Last-persisted window bounds; the tick loop saves whenever live bounds diverge.
     last_saved_bounds: Bounds<Pixels>,
     /// Phase-3 tab data (fetched once off-thread at startup; None = still loading).
@@ -395,10 +768,67 @@ pub struct Pkiller {
     viewport_h: f32,
     /// Settings / keyboard-shortcuts overlay — gear button pinned to the rail bottom.
     settings_open: bool,
+    /// Theme choice ("dark" | "glass"), persisted in layout.json. Glass visuals are a
+    /// future update; the selection is remembered now.
+    theme: String,
+    /// Processes data-column order + widths (persisted). NAME stays the flexible anchor.
+    col_order: Vec<String>,
+    col_widths: HashMap<String, f32>,
+    col_drag: Option<ColDrag>,
+    /// A column drag just ended with real movement — eats the next sort click.
+    just_col_dragged: bool,
+    /// Rail tab order (labels), persisted; drag-reorder like columns.
+    tab_order: Vec<String>,
+    tab_drag: Option<TabDrag>,
+    just_tab_dragged: bool,
+    /// Latest system-wide performance sample (Performance tab + Processes totals bar).
+    perf: Option<pk_win::perf::PerfSample>,
+    /// Ring buffers for Performance-tab graphs — 60 samples ≈ 1 minute at 1 Hz.
+    perf_hist_cpu: VecDeque<f32>,
+    /// Per-core CPU snapshots (suggestion 6): each entry = all cores' % at one tick.
+    perf_hist_cores: VecDeque<Vec<f32>>,
+    perf_hist_mem_pct: VecDeque<f32>,
+    perf_hist_disk: VecDeque<f32>,
+    perf_hist_net_rx: VecDeque<f32>,
+    perf_hist_net_tx: VecDeque<f32>,
+    perf_hist_gpu_mb: VecDeque<f64>,
+    /// Selected Performance sub-view (persisted in layout.json).
+    perf_view: PerfMetric,
+    /// Open row context menu (right-click), if any.
+    ctx_menu: Option<CtxMenu>,
+    /// Columns hidden via the settings picker (persisted in layout.json).
+    col_hidden: HashSet<String>,
+    /// Suggestion 5: Details tab hierarchy mode (DFS parent→child order + indent).
+    details_tree: bool,
+    /// Suggestion 7: always-on-top + window opacity (persisted in layout.json).
+    aot: bool,
+    opacity_pct: f32,
+    /// Background-slider alpha (0-100): 0 = no base fill (lines only), 100 = solid dark.
+    bg_opacity: f32,
+    hwnd_val: Option<isize>,
+    /// Glass engine state machine: bounded retries, then the
+    /// app's own translucent fill stays as the backdrop for good.
+    glass_retries: u8,
+    glass_next_retry_tick: u64,
+    glass_running_logged: bool,
+    /// Glass look (0-100 each), persisted; fed to rf_glass::set_look live.
+    look_frost: f32,
+    look_tint: f32,
+    look_refraction: f32,
+    look_saturation: f32,
+    /// Mean brightness behind the glass (engine readback), for the adaptive wash. None = no glass.
+    backdrop_lum: Option<f32>,
+    win_style_applied: bool,
+    /// Window size cache for overlay clamping (updated each render).
+    win_w: f32,
+    win_h: f32,
+    /// One-shot system identity (CPU/GPU/NIC names, core count) for info panels.
+    sys_info: pk_win::perf::SysInfo,
 }
 
 impl Pkiller {
     fn new() -> Self {
+        let (col_order, col_widths) = load_col_prefs();
         Pkiller {
             view: ViewKind::Processes,
             groups: Vec::new(),
@@ -423,6 +853,10 @@ impl Pkiller {
             sort: SortOrder::DEFAULT,
             io_rate: HashMap::new(),
             prev_io: HashMap::new(),
+            io_read_rate: HashMap::new(),
+            io_write_rate: HashMap::new(),
+            prev_io_read: HashMap::new(),
+            prev_io_write: HashMap::new(),
             last_saved_bounds: load_window_bounds().unwrap_or_else(default_window_bounds),
             startup: None,
             services: None,
@@ -448,6 +882,42 @@ impl Pkiller {
             scroll_drag: None,
             viewport_h: 600.0,
             settings_open: false,
+            details_tree: load_details_tree(),
+            aot: false,
+            opacity_pct: 100.0,
+            bg_opacity: load_win_style().2,
+            hwnd_val: None,
+            glass_retries: 0,
+            glass_next_retry_tick: 0,
+            glass_running_logged: false,
+            look_frost: 52.0,
+            look_tint: 50.0,
+            look_refraction: 67.0,
+            look_saturation: 62.0,
+            backdrop_lum: None,
+            win_style_applied: false,
+            theme: load_theme(),
+            col_order,
+            col_widths,
+            col_drag: None,
+            just_col_dragged: false,
+            tab_order: load_tab_order(),
+            tab_drag: None,
+            just_tab_dragged: false,
+            perf: None,
+            perf_hist_cpu: VecDeque::new(),
+            perf_hist_mem_pct: VecDeque::new(),
+            perf_hist_disk: VecDeque::new(),
+            perf_hist_net_rx: VecDeque::new(),
+            perf_hist_net_tx: VecDeque::new(),
+            perf_hist_gpu_mb: VecDeque::new(),
+            perf_hist_cores: VecDeque::new(),
+            perf_view: load_perf_view(),
+            ctx_menu: None,
+            col_hidden: load_col_hidden(),
+            win_w: 900.0,
+            win_h: 650.0,
+            sys_info: pk_win::perf::system_info(),
         }
     }
 
@@ -468,6 +938,11 @@ impl Pkiller {
     /// Translated template with {0}/{1} substitution.
     fn t_fmt(&self, key: &str, a: &str, b: &str) -> String {
         self.l10n.t_fmt(key, a, b)
+    }
+
+    /// Translated template with {0}/{1}/{2} substitution.
+    fn t_fmt3(&self, key: &str, a: &str, b: &str, c: &str) -> String {
+        self.l10n.t_fmt3(key, a, b, c)
     }
 
     /// 1 Hz background loop (never-wait discipline): the task owns its data
@@ -491,6 +966,7 @@ impl Pkiller {
         cx.spawn_in(window, async move |this, window| {
             let mut source = SnapshotSource::new();
             let mut sampler = CpuSampler::new(source.logical_processor_count() as i32);
+            let mut perf = pk_win::perf::PerfSampler::new();
             let presenter = ProcessListPresenter::default();
             let mut snapshot: Vec<ProcessInfo> = Vec::new();
             let mut last = Instant::now();
@@ -506,8 +982,12 @@ impl Pkiller {
                 sampler.sample_in_place(&mut snapshot, elapsed);
                 let groups =
                     presenter.present(&snapshot, source.current_session_id(), None, SortOrder::DEFAULT);
+                // System-wide perf snapshot (CPU/RAM/disk/net/GPU) — cheap, off the UI thread.
+                let psample = perf.as_mut().map(|p| p.sample());
 
                 _ = this.update_in(window, move |view: &mut Pkiller, window, cx| {
+                    // Glass sync: attach / detach / observe the real glass backdrop (1 Hz).
+                    view.sync_glass(window);
                     // Window-size memory: persist bounds when they change (checked each tick;
                     // the file write only happens after an actual move/resize). Win11 frame
                     // math shifts the realized rect a few px vs the requested bounds (border/
@@ -531,8 +1011,11 @@ impl Pkiller {
                     // User-driven sort applied on arrival — grouping stays off the UI thread;
                     // re-sorting ~60 groups is sub-millisecond.
                     let groups = ProcessListPresenter::sort(groups, view.sort);
-                    // Display-only IO rate: cumulative read+write delta per group over elapsed.
+                    // Display-only IO rate: cumulative read+write delta per group over elapsed,
+                    // plus the read/write split for the READ/WRITE columns (bytes/sec).
                     let mut rates = HashMap::new();
+                    let mut r_rates = HashMap::new();
+                    let mut w_rates = HashMap::new();
                     for g in &groups {
                         let cur = (g.read_bytes.max(0) as u64)
                             .saturating_add(g.write_bytes.max(0) as u64);
@@ -540,8 +1023,20 @@ impl Pkiller {
                             rates.insert(g.key.clone(), cur.saturating_sub(*prev) as f64 / elapsed.max(1e-3));
                         }
                         view.prev_io.insert(g.key.clone(), cur);
+                        let rcur = g.read_bytes.max(0) as u64;
+                        let wcur = g.write_bytes.max(0) as u64;
+                        if let Some(prev) = view.prev_io_read.get(&g.key) {
+                            r_rates.insert(g.key.clone(), rcur.saturating_sub(*prev) as f64 / elapsed.max(1e-3));
+                        }
+                        if let Some(prev) = view.prev_io_write.get(&g.key) {
+                            w_rates.insert(g.key.clone(), wcur.saturating_sub(*prev) as f64 / elapsed.max(1e-3));
+                        }
+                        view.prev_io_read.insert(g.key.clone(), rcur);
+                        view.prev_io_write.insert(g.key.clone(), wcur);
                     }
                     view.io_rate = rates;
+                    view.io_read_rate = r_rates;
+                    view.io_write_rate = w_rates;
                     // Per-process IO rates (Details disk column) + pid→group map (app icons).
                     let mut prates = HashMap::new();
                     let mut pmap = HashMap::new();
@@ -564,6 +1059,29 @@ impl Pkiller {
                         .collect();
                     view.groups = groups;
                     view.flat = flat;
+                    // Performance sample: store latest + push graph history (60-sample cap).
+                    if let Some(ps) = &psample {
+                        let mem_pct = if ps.mem_total_mb > 0.0 {
+                            (ps.mem_used_mb / ps.mem_total_mb * 100.0) as f32
+                        } else { 0.0 };
+                        view.perf_hist_cpu.push_back(ps.cpu_pct);
+                        view.perf_hist_mem_pct.push_back(mem_pct);
+                        view.perf_hist_disk.push_back(ps.disk_pct);
+                        view.perf_hist_net_rx.push_back(ps.net_rx_mbps as f32);
+                        view.perf_hist_net_tx.push_back(ps.net_tx_mbps as f32);
+                        if let Some(g) = ps.gpu_mem_used_mb {
+                            view.perf_hist_gpu_mb.push_back(g);
+                        }
+                        view.perf_hist_cores.push_back(ps.per_core_cpu.clone());
+                        while view.perf_hist_cpu.len() > 60 { view.perf_hist_cpu.pop_front(); }
+                        while view.perf_hist_mem_pct.len() > 60 { view.perf_hist_mem_pct.pop_front(); }
+                        while view.perf_hist_disk.len() > 60 { view.perf_hist_disk.pop_front(); }
+                        while view.perf_hist_net_rx.len() > 60 { view.perf_hist_net_rx.pop_front(); }
+                        while view.perf_hist_net_tx.len() > 60 { view.perf_hist_net_tx.pop_front(); }
+                        while view.perf_hist_gpu_mb.len() > 60 { view.perf_hist_gpu_mb.pop_front(); }
+                        while view.perf_hist_cores.len() > 60 { view.perf_hist_cores.pop_front(); }
+                    }
+                    view.perf = psample;
                     // Sparkline history for the preview card: per-group cpu% + mem MB, 60-sample cap.
                     for g in view.groups.iter() {
                         let entry = view.hist.entry(g.key.clone()).or_default();
@@ -686,6 +1204,31 @@ impl Pkiller {
         }
     }
 
+    /// "End tree" (suggestion E): the selected group's processes plus every descendant via
+    /// parent_pid links. Always confirms — a subtree kill is destructive and its size is not
+    /// obvious from the row. Force action: mixed headless/windowed members make a graceful
+    /// pass ambiguous, and force always confirms per the ported contract.
+    fn end_tree(&mut self, key: String) {
+        let Some(g) = self.groups.iter().find(|g| g.key == key).cloned() else { return };
+        let roots: Vec<i32> = g.processes.iter().map(|p| p.pid).collect();
+        let all = pk_core::subtree_pids(&self.flat, &roots);
+        let procs: Vec<_> = self.flat.iter()
+            .filter(|p| all.contains(&p.pid))
+            .map(|p| p.identity())
+            .collect();
+        if procs.is_empty() { return; }
+        let target = AppStopTarget {
+            key: format!("tree_{}", g.key),
+            display_name: g.display_name.clone(),
+            processes: procs,
+        };
+        let (title, body) = self.stop_confirmation_texts(std::slice::from_ref(&target), StopAction::ForceStop);
+        self.pending_stop = Some(PendingStop {
+            action: StopAction::ForceStop, title, body, targets: vec![target],
+        });
+        self.selected.clear();
+    }
+
     /// Row-end power-button flow (prototype's `end-one`): single windowed app → graceful,
     /// straight through; headless → force + confirm. Same StopPlanner rules as the batch path.
     fn end_one(&mut self, key: String) {
@@ -804,12 +1347,12 @@ impl Pkiller {
                     )
                     .child(
                         div().text_size(px(12.5)).text_color(ink())
-                            .child(Label::new("PKiller")),
+                            .child(Label::new("PKiller").text_size(px(12.5)).text_color(ink_dim())),
                     )
                     .child(div().w(px(1.)).h(px(16.)).bg(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.13 }))
                     .child(
                         div().text_size(px(11.5)).text_color(ink_dim())
-                            .child(Label::new(self.t(self.view.label()))),
+                            .child(Label::new(self.t(self.view.label())).text_size(px(12.5)).text_color(ink_dim())),
                     ),
             )
     }
@@ -823,8 +1366,19 @@ impl Pkiller {
         // flex gives the spacer the full height and pushes the gear off-window — horizontal
         // spacers are fine, vertical ones are not. Absolute placement is deterministic.)
         let mut col = div().v_flex().w(px(72.)).h_full().relative().pt(px(10.)).pb(px(8.)).px(px(6.)).gap_1()
-            .border_r_1().border_color(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 });
-        for v in ViewKind::ALL {
+            .border_r_1().border_color(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 })
+            .on_mouse_up(MouseButton::Left, cx.listener(|this: &mut Pkiller, _, _, cx| {
+                if let Some(d) = this.tab_drag.take() {
+                    if d.moved > 4.0 {
+                        this.just_tab_dragged = true; // eat the view-switch click that ends the drag
+                        save_tab_order(&this.tab_order);
+                    }
+                    cx.notify();
+                }
+            }));
+        // Tabs render in the user's persisted order; body-drag reorders via hover-swap.
+        for label in self.tab_order.iter() {
+            let v = ViewKind::from_label(label);
             let active = self.view == v;
             let svg: &[u8] = match v {
                 ViewKind::Processes => SVG_ACTIVITY,
@@ -832,6 +1386,7 @@ impl Pkiller {
                 ViewKind::Startup => SVG_STARTUP,
                 ViewKind::Users => SVG_USERS,
                 ViewKind::Services => SVG_SERVICES,
+                ViewKind::Performance => SVG_GAUGE,
             };
             let btn = div().v_flex().items_center().justify_center().gap_1()
                 .pt(px(9.)).pb(px(8.))
@@ -840,8 +1395,41 @@ impl Pkiller {
                 .text_size(px(10.5))
                 .text_color(if active { accent() } else { ink_dim() })
                 .child(Icon::default().data(svg).size(px(19.)))
-                .child(Label::new(self.t(v.label())));
-            col = col.child(click(btn, format!("rail_{}", v.label()), cx.listener(move |this: &mut Pkiller, _, _, cx| {
+                .child(Label::new(self.t(v.label())).text_size(px(10.5)).text_color(if active { accent() } else { ink_dim() }));
+            let k_down = label.clone();
+            let k_move = label.clone();
+            let item = div()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut Pkiller, ev: &MouseDownEvent, _, cx| {
+                    this.tab_drag = Some(TabDrag { key: k_down.clone(), last_y: f32::from(ev.position.y), moved: 0.0 });
+                    cx.notify();
+                }))
+                .on_mouse_move(cx.listener(move |this: &mut Pkiller, ev: &MouseMoveEvent, _, cx| {
+                    let Some(d) = this.tab_drag.as_mut() else { return; };
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.tab_drag = None; // released outside — self-heal
+                        cx.notify();
+                        return;
+                    }
+                    let y = f32::from(ev.position.y);
+                    d.moved += (y - d.last_y).abs();
+                    d.last_y = y;
+                    if d.moved > 4.0 && d.key != *k_move {
+                        // Hover-swap: the tab under the cursor trades places with the dragged one.
+                        if let (Some(a), Some(b)) = (
+                            this.tab_order.iter().position(|x| x == &d.key),
+                            this.tab_order.iter().position(|x| x == k_move.as_str()),
+                        ) {
+                            if a != b { this.tab_order.swap(a, b); }
+                        }
+                    }
+                    cx.notify();
+                }))
+                .child(btn);
+            col = col.child(click(item, format!("rail_{}", v.label()), cx.listener(move |this: &mut Pkiller, _, _, cx| {
+                if this.just_tab_dragged {
+                    this.just_tab_dragged = false; // the drag's own mouseup — not a view switch
+                    return;
+                }
                 this.view = v;
                 cx.notify();
             })));
@@ -853,6 +1441,116 @@ impl Pkiller {
     /// probe-verified that absolute children of the flex rail column never paint in this
     /// fork, while body-level absolutes do (the overlay scrims use exactly this). Top is
     /// computed from the client height: gear_bottom_margin 8 + height 54.
+    /// Right-click context menu: solid card (no stacked translucency) over a
+    /// click-catching scrim; any left click outside dismisses it (never trap the user).
+    fn ctx_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(m) = self.ctx_menu.as_ref() else { return div() };
+        const ITEM_H: f32 = 32.0;
+        const MENU_W: f32 = 196.0;
+        let x = m.x.min((self.win_w - MENU_W - 8.0).max(8.0));
+        let y = m.y.min((self.win_h - ITEM_H * 5.0 - 24.0).max(8.0));
+
+        // Proven settings_overlay pattern: the scrim IS the root container (absolute,
+        // w_full/h_full, no offsets — probe-proven at the origin) and dismisses via click()
+        // with an ElementId; the card becomes its child and swallows clicks so in-card
+        // interaction never dismisses. A sibling scrim with on_mouse_down did not reliably
+        // precede item clicks (probe: Copy-name click died).
+        let scrim = div().absolute().w_full().h_full()
+            .bg(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.15 });
+        let scrim = click(scrim, "ctx_scrim", cx.listener(|this: &mut Pkiller, _, _, cx| {
+            this.ctx_menu = None;
+            cx.notify();
+        }));
+
+        // Explicit height is mandatory: absolute + auto-sizing paints nothing in this fork
+        // (the gear-button quirk). 5 + 5×32 + 5 = 170.
+        // v_flex is mandatory: gpui's default direction would lay the items out in a row
+        // and overflow_hidden would clip them to nothing (probe-proven).
+        let mut menu = div().absolute().left(px(x)).top(px(y)).w(px(MENU_W)).h(px(170.))
+            .v_flex()
+            .rounded(px(9.))
+            .bg(card_bg())
+            .border_1().border_color(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
+            .py(px(5.))
+            .overflow_hidden();
+
+        // End task — routes through the existing confirmation flow (contract preserved).
+        let item_end = {
+            let k = m.key.clone();
+            let d = div().h(px(ITEM_H)).px(px(12.)).flex().items_center()
+                .child(Label::new(self.t("End task")).text_size(px(12.)).text_color(danger()));
+            click(d, "ctx_end", cx.listener(move |this: &mut Pkiller, _, _, cx| {
+                this.ctx_menu = None;
+                this.end_one(k.clone());
+                cx.notify();
+            }))
+        };
+        // Open file location — explorer /select on the group's first known image path.
+        let item_loc = {
+            let pt = m.path.clone();
+            let d = div().h(px(ITEM_H)).px(px(12.)).flex().items_center()
+                .child(Label::new(self.t("Open file location")).text_size(px(12.)).text_color(ink()));
+            click(d, "ctx_loc", cx.listener(move |this: &mut Pkiller, _, _, cx| {
+                this.ctx_menu = None;
+                if let Some(pt) = pt.clone() {
+                    // CREATE_NO_WINDOW keeps the security promise: no console flash.
+                    let _ = std::process::Command::new("explorer.exe")
+                        .args([format!("/select,\"{}\"", pt)])
+                        .creation_flags(0x0800_0000)
+                        .spawn();
+                }
+                cx.notify();
+            }))
+        };
+        // Search online — encoded query through cmd start, again windowless.
+        let item_search = {
+            let n = m.name.clone();
+            let d = div().h(px(ITEM_H)).px(px(12.)).flex().items_center()
+                .child(Label::new(self.t("Search online")).text_size(px(12.)).text_color(ink()));
+            click(d, "ctx_search", cx.listener(move |this: &mut Pkiller, _, _, cx| {
+                this.ctx_menu = None;
+                let url = format!("https://www.google.com/search?q={}", url_encode(&n));
+                let _ = std::process::Command::new("cmd.exe")
+                    .args(["/C", "start", "", &url])
+                    .creation_flags(0x0800_0000)
+                    .spawn();
+                cx.notify();
+            }))
+        };
+        // Copy name — straight to the system clipboard.
+        let item_copy = {
+            let n = m.name.clone();
+            let d = div().h(px(ITEM_H)).px(px(12.)).flex().items_center()
+                .child(Label::new(self.t("Copy name")).text_size(px(12.)).text_color(ink()));
+            click(d, "ctx_copy", cx.listener(move |this: &mut Pkiller, _, _, cx| {
+                this.ctx_menu = None;
+                cx.write_to_clipboard(ClipboardItem {
+                    entries: vec![ClipboardEntry::String(n.clone().into())],
+                });
+                cx.notify();
+            }))
+        };
+
+        // End tree — the group plus every descendant process; always confirms (destructive).
+        let item_tree = {
+            let k = m.key.clone();
+            let d = div().h(px(ITEM_H)).px(px(12.)).flex().items_center()
+                .child(Label::new(self.t("End tree")).text_size(px(12.)).text_color(danger()));
+            click(d, "ctx_tree", cx.listener(move |this: &mut Pkiller, _, _, cx| {
+                this.ctx_menu = None;
+                this.end_tree(k.clone());
+                cx.notify();
+            }))
+        };
+
+        menu = menu.child(item_end).child(item_tree).child(item_loc).child(item_search).child(item_copy);
+        // The card swallows clicks so the scrim doesn't dismiss on in-card interaction.
+        let menu = click(menu, "ctx_card", cx.listener(|_this: &mut Pkiller, _, _, cx| {
+            cx.stop_propagation();
+        }));
+        scrim.child(menu)
+    }
+
     fn gear_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let gear = div().v_flex().items_center().justify_center().gap_1()
             .absolute().top(px(self.gear_top)).left(px(6.)).w(px(60.)).h(px(54.))
@@ -862,7 +1560,7 @@ impl Pkiller {
             .text_size(px(10.5))
             .text_color(ink_dim())
             .child(Icon::default().data(SVG_GEAR).size(px(19.)))
-            .child(Label::new(self.t("Settings")));
+            .child(Label::new(self.t("Settings")).text_size(px(10.5)).text_color(ink_dim()));
         click(gear, "rail_settings", cx.listener(|this: &mut Pkiller, _, _, cx| {
             this.settings_open = true;
             cx.notify();
@@ -911,7 +1609,7 @@ impl Pkiller {
             .text_size(px(12.))
             .text_color(if has_selection { danger() } else { ink_faint() })
             .child(Icon::default().data(SVG_POWER).size(px(13.)))
-            .child(Label::new(self.t("End")));
+            .child(Label::new(self.t("End")).text_size(px(12.)).text_color(if has_selection { danger() } else { ink_faint() }));
         let end_btn = click(end_btn, "end_apps", cx.listener(|this: &mut Pkiller, _, _, cx| {
             if this.selected.is_empty() {
                 return;
@@ -961,6 +1659,99 @@ impl Pkiller {
             .child(Label::new(self.t_fmt("tick {0}", &self.tick.to_string(), "")))
     }
 
+    /// Glass sync (called from the 1 Hz tick): the real bend-and-frost backdrop engine —
+    /// rf-glass engine — attached whenever the Background slider asks for true transparency
+    /// (bg < 95), detached when the base goes solid (Mica depth instead). GPUI stays untouched:
+    /// the window is already Transparent, the engine composites its own target behind the scene.
+    /// On engine failure the app's own translucent fill (root_bg) remains the backdrop — the
+    /// pre-glass look — with at most 3 retries spaced (5 s / 30 s / 120 s).
+    fn sync_glass(&mut self, window: &mut Window) {
+        let Ok(wh) = HasWindowHandle::window_handle(window) else { return };
+        let RawWindowHandle::Win32(w32) = wh.as_raw() else { return };
+        let hwnd = w32.hwnd.get();
+        if self.hwnd_val.is_none() { self.hwnd_val = Some(hwnd); }
+
+        if self.bg_opacity < 95.0 {
+            match rf_glass::state(hwnd) {
+                rf_glass::GlassState::Running => {
+                    if !self.glass_running_logged {
+                        glass_dbg("running", "");
+                        self.glass_running_logged = true;
+                    }
+                    self.glass_retries = 0;
+                    // Adaptive wash input: mean brightness behind the glass (free readback).
+                    self.backdrop_lum = rf_glass::backdrop_luma(hwnd);
+                }
+                rf_glass::GlassState::Failed(why) => {
+                    glass_dbg("failed", &why);
+                    self.glass_running_logged = false;
+                    if self.glass_retries < 3 && self.tick >= self.glass_next_retry_tick {
+                        self.glass_retries += 1;
+                        let wait = match self.glass_retries { 1 => 5, 2 => 30, _ => 120 };
+                        self.glass_next_retry_tick = self.tick + wait;
+                        if rf_glass::attach_with(hwnd, rf_glass::GlassOptions::window(true)) {
+                            glass_dbg("reattach", "");
+                        } else {
+                            glass_dbg("reattach_failed", "");
+                        }
+                    }
+                }
+                rf_glass::GlassState::Off => {
+                    if self.glass_retries < 3 && self.tick >= self.glass_next_retry_tick {
+                        self.glass_retries += 1;
+                        let wait = match self.glass_retries { 1 => 5, 2 => 30, _ => 120 };
+                        self.glass_next_retry_tick = self.tick + wait;
+                        if rf_glass::attach_with(hwnd, rf_glass::GlassOptions::window(true)) {
+                            glass_dbg("attach", "");
+                        } else {
+                            glass_dbg("attach_failed", "");
+                        }
+                    }
+                }
+                rf_glass::GlassState::Starting => {}
+            }
+        } else if rf_glass::state(hwnd) != rf_glass::GlassState::Off {
+            rf_glass::detach(hwnd);
+            glass_dbg("detached", "");
+            self.glass_running_logged = false;
+        }
+    }
+
+    /// Suggestion 7: always-on-top Z-order + layered-window opacity on the native HWND.
+    /// The handle is fetched once via raw-window-handle, then cached in hwnd_val.
+    fn apply_win_style(&mut self, window: &mut Window) {
+        let hwnd = match self.hwnd_val {
+            Some(v) => v as *mut c_void,
+            None => {
+                let Ok(wh) = HasWindowHandle::window_handle(window) else { return };
+                let RawWindowHandle::Win32(w32) = wh.as_raw() else { return };
+                let v = w32.hwnd.get();
+                self.hwnd_val = Some(v);
+                v as *mut c_void
+            }
+        };
+        // Edition-2024 unsafe-extern calls; hwnd is our own cached window handle.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                if self.aot { (-1isize) as *mut c_void } else { (-2isize) as *mut c_void },
+                0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if self.opacity_pct < 100.0 {
+                if ex & WS_EX_LAYERED == 0 {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+                }
+                let byte = (self.opacity_pct.clamp(OPACITY_MIN, 100.0) / 100.0 * 255.0).round() as u8;
+                SetLayeredWindowAttributes(hwnd, 0, byte, LWA_ALPHA);
+            } else if ex & WS_EX_LAYERED != 0 {
+                // Back to opaque: drop the layered style (alpha becomes irrelevant).
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !WS_EX_LAYERED);
+            }
+        }
+    }
+
     // ---------- content per view ----------
 
     /// Manual scroll region — replaces kit's `overflow_y_scrollbar` wrapper, which never
@@ -968,6 +1759,254 @@ impl Pkiller {
     /// probe-verified 2026-12-22). Structure: clip container → negative-margin content +
     /// custom scrollbar overlay. Wheel via `on_scroll_wheel`; the bar gives mouse-drag
     /// navigation (user request). Offsets are per-view and survive tab switches.
+    /// TM-style canvas graph: horizontal grid + filled area columns + a crisp stroke line on
+    /// top. `series` holds owned value lists so the paint closure stays 'static; values are
+    /// raw units scaled by `scale_max`.
+    fn perf_canvas(&self, series: Vec<(Vec<f32>, Rgba)>, scale_max: f32) -> impl IntoElement {
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                let ox = f32::from(bounds.origin.x);
+                let oy = f32::from(bounds.origin.y);
+                // Horizontal grid at 0/25/50/75/100% of scale.
+                for g in 0..=4 {
+                    let y = oy + h * (g as f32) / 4.0;
+                    window.paint_quad(quad(
+                        Bounds { origin: point(px(ox), px(y - 0.5)), size: size(px(w), px(1.0)) },
+                        px(0.), Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.07 }, px(0.), transparent(), Default::default(),
+                    ));
+                }
+                for (vals, color) in &series {
+                    if vals.len() < 2 { continue; }
+                    let cw = w / vals.len() as f32;
+                    // Filled area: one column per sample (TM's solid-graph look).
+                    for (i, v) in vals.iter().enumerate() {
+                        let vh = (v / scale_max).clamp(0.0, 1.0) * h;
+                        if vh <= 0.0 { continue; }
+                        window.paint_quad(quad(
+                            Bounds { origin: point(px(ox + cw * i as f32), px(oy + h - vh)), size: size(px(cw.max(1.0)), px(vh)) },
+                            px(0.), Rgba { r: color.r, g: color.g, b: color.b, a: 0.30 }, px(0.), transparent(), Default::default(),
+                        ));
+                    }
+                    // Stroke line on top of the fill.
+                    let mut builder = PathBuilder::stroke(px(1.5));
+                    for (i, v) in vals.iter().enumerate() {
+                        let x = ox + cw * (i as f32 + 0.5);
+                        let y = oy + h - (v / scale_max).clamp(0.0, 1.0) * h;
+                        if i == 0 { builder.move_to(point(px(x), px(y))); } else { builder.line_to(point(px(x), px(y))); }
+                    }
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, *color);
+                    }
+                }
+            },
+        )
+        .size_full()
+    }
+
+    /// Suggestion 6: per-core sparkline grid — one mini filled graph per logical processor,
+    /// painted as a single canvas (cell layout computed from the paint bounds).
+    fn perf_cores_canvas(&self, hist: Vec<Vec<f32>>, cols: usize) -> impl IntoElement {
+        let n = hist.last().map(|v| v.len()).unwrap_or(0);
+        let rows = if cols > 0 { (n + cols - 1) / cols } else { 0 };
+        let cell_h = 34.0f32;
+        let gap = 6.0f32;
+        let total_h = rows as f32 * (cell_h + gap);
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let w = f32::from(bounds.size.width);
+                let ox = f32::from(bounds.origin.x);
+                let oy = f32::from(bounds.origin.y);
+                if cols == 0 || hist.is_empty() { return; }
+                let Some(last) = hist.last() else { return };
+                let cell_w = (w - gap * (cols as f32 - 1.0)) / cols as f32;
+                for c in 0..last.len() {
+                    let cx = ox + (c as f32 % cols as f32) * (cell_w + gap);
+                    let cy = oy + (c as f32 / cols as f32).floor() * (cell_h + gap);
+                    // Cell background.
+                    window.paint_quad(quad(
+                        Bounds { origin: point(px(cx), px(cy)), size: size(px(cell_w), px(cell_h)) },
+                        px(5.), Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.04 }, px(5.), transparent(), Default::default(),
+                    ));
+                    // Sparkline for this core: filled columns + stroke (TM's solid-graph look).
+                    let series: Vec<f32> = hist.iter().filter_map(|snap| snap.get(c).copied()).collect();
+                    if series.len() < 2 { continue; }
+                    let cw = cell_w / series.len() as f32;
+                    for (i, v) in series.iter().enumerate() {
+                        let vh = (v / 100.0).clamp(0.0, 1.0) * (cell_h - 4.0);
+                        if vh <= 0.0 { continue; }
+                        window.paint_quad(quad(
+                            Bounds { origin: point(px(cx + cw * i as f32), px(cy + cell_h - 2.0 - vh)), size: size(px(cw.max(1.0)), px(vh)) },
+                            px(0.), Rgba { r: 0.19, g: 0.82, b: 0.35, a: 0.30 }, px(0.), transparent(), Default::default(),
+                        ));
+                    }
+                    let mut builder = PathBuilder::stroke(px(1.2));
+                    for (i, v) in series.iter().enumerate() {
+                        let x = cx + cw * (i as f32 + 0.5);
+                        let y = cy + cell_h - 2.0 - (v / 100.0).clamp(0.0, 1.0) * (cell_h - 4.0);
+                        if i == 0 { builder.move_to(point(px(x), px(y))); } else { builder.line_to(point(px(x), px(y))); }
+                    }
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, rgb(0x30d158));
+                    }
+                }
+            },
+        )
+        .w_full()
+        .h(px(total_h))
+    }
+
+    /// Performance tab rebuilt Task-Manager-style: component sub-nav chips on top, then a big
+    /// value + canvas graph (grid, area fill, stroke line) with a right-hand info column of
+    /// static identity rows. Data lands at 1 Hz from the tick task; until the first sample
+    /// arrives the tab shows an empty state. Untranslated strings fall back to their key.
+    fn performance_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Sub-nav chips — Task Manager's component switcher.
+        let mut nav = div().h(px(36.)).flex().items_center().gap(px(6.));
+        for m in PerfMetric::ALL {
+            let active = self.perf_view == m;
+            let chip = div().h(px(28.)).px(px(12.)).rounded(px(7.))
+                .flex().items_center()
+                .bg(if active { accent_soft() } else { transparent() })
+                .text_size(px(12.))
+                .text_color(if active { accent() } else { ink_dim() })
+                .child(Label::new(self.t(m.label())).text_size(px(12.)).text_color(if active { accent() } else { ink_dim() }));
+            let chip = click(chip, format!("perf_metric_{}", m.label()), cx.listener(move |this: &mut Pkiller, _, _, cx| {
+                this.perf_view = m;
+                save_perf_view(m);
+                cx.notify();
+            }));
+            nav = nav.child(chip);
+        }
+
+        let Some(ps) = self.perf.as_ref() else {
+            let waiting = div().w_full().rounded(px(10.))
+                .bg(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.04 })
+                .border_1().border_color(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 })
+                .p(px(24.))
+                .child(Label::new(self.t("Waiting for performance data...")).text_color(ink_dim()));
+            return div().v_flex().flex_1().px(px(14.)).pt(px(8.)).gap(px(10.))
+                .child(nav).child(waiting);
+        };
+
+        // Per-metric payload: big value, graph series, scale, info rows.
+        let mut value_text = String::new();
+        let mut sub_text = String::new();
+        let mut series: Vec<(Vec<f32>, Rgba)> = Vec::new();
+        let mut scale_max = 100.0f32;
+        let mut rows: Vec<(String, String)> = Vec::new();
+        match self.perf_view {
+            PerfMetric::Cpu => {
+                let vals: Vec<f32> = self.perf_hist_cpu.iter().copied().collect();
+                value_text = format!("{:.0}%", ps.cpu_pct);
+                sub_text = self.t("Utilization");
+                series = vec![(vals, rgb(0x30d158))];
+                scale_max = 100.0;
+                rows.push((self.t("CPU"), self.sys_info.cpu_name.clone()));
+                rows.push((self.t("Logical processors"), self.sys_info.logical_procs.to_string()));
+                if self.sys_info.cpu_mhz > 0 {
+                    rows.push((self.t("Base speed"), format!("{} MHz", self.sys_info.cpu_mhz)));
+                }
+            }
+            PerfMetric::Memory => {
+                let total_gb = (ps.mem_total_mb as f32 / 1024.0).max(0.1);
+                let vals: Vec<f32> = self.perf_hist_mem_pct.iter().map(|p| p / 100.0 * total_gb).collect();
+                value_text = format!("{:.1} / {:.0} GB", ps.mem_used_mb / 1024.0, total_gb);
+                sub_text = self.t("In use");
+                series = vec![(vals, rgb(0x0a84ff))];
+                scale_max = total_gb;
+                rows.push((self.t("Installed"), format!("{:.0} GB", total_gb)));
+                rows.push((self.t("In use"), format!("{:.1} GB", ps.mem_used_mb / 1024.0)));
+                rows.push((self.t("Available"), format!("{:.1} GB", ps.mem_avail_mb / 1024.0)));
+                rows.push((self.t("Committed"), format!("{:.1} / {:.0} GB", ps.commit_used_mb / 1024.0, ps.commit_limit_mb / 1024.0)));
+            }
+            PerfMetric::Disk => {
+                let vals: Vec<f32> = self.perf_hist_disk.iter().copied().collect();
+                value_text = format!("{:.0}%", ps.disk_pct);
+                sub_text = self.t("Active time");
+                series = vec![(vals, rgb(0xff9f0a))];
+                scale_max = 100.0;
+                rows.push((self.t("Active time"), format!("{:.0}%", ps.disk_pct)));
+                rows.push((self.t("Read"), format!("{:.1} MB/s", ps.disk_read_mbs)));
+                rows.push((self.t("Write"), format!("{:.1} MB/s", ps.disk_write_mbs)));
+            }
+            PerfMetric::Network => {
+                let rx: Vec<f32> = self.perf_hist_net_rx.iter().copied().collect();
+                let tx: Vec<f32> = self.perf_hist_net_tx.iter().copied().collect();
+                scale_max = rx.iter().chain(tx.iter()).cloned().fold(1.0f32, f32::max);
+                value_text = format!("↓ {:.2} · ↑ {:.2} Mb/s", ps.net_rx_mbps, ps.net_tx_mbps);
+                sub_text = self.t("Receive / Send");
+                series = vec![(rx, rgb(0xbf5af2)), (tx, rgb(0x64d2ff))];
+                if let Some(a) = self.sys_info.net_adapters.first() {
+                    rows.push((self.t("Adapter"), a.clone()));
+                }
+                rows.push((self.t("Receive"), format!("{:.2} Mb/s", ps.net_rx_mbps)));
+                rows.push((self.t("Send"), format!("{:.2} Mb/s", ps.net_tx_mbps)));
+            }
+            PerfMetric::Gpu => {
+                let vals: Vec<f32> = self.perf_hist_gpu_mb.iter().map(|&v| v as f32).collect();
+                scale_max = vals.iter().cloned().fold(1.0f32, f32::max);
+                value_text = match ps.gpu_mem_used_mb { Some(g) => format!("{:.0} MB", g), None => "—".to_string() };
+                sub_text = self.t("Dedicated GPU memory in use");
+                series = vec![(vals, rgb(0x64d2ff))];
+                rows.push((self.t("GPU"), if self.sys_info.gpu_names.is_empty() { "—".to_string() } else { self.sys_info.gpu_names.join(", ") }));
+                rows.push((self.t("Dedicated GPU memory in use"), match ps.gpu_mem_used_mb { Some(g) => format!("{:.0} MB", g), None => self.t("Not available") }));
+            }
+        }
+
+        // Info column (TM's right-hand static facts panel).
+        let mut info = div().w(px(230.)).v_flex().gap(px(5.));
+        for (k, v) in rows {
+            info = info.child(
+                div().flex().justify_between().gap(px(8.))
+                    .child(Label::new(k).text_size(px(11.5)).text_color(ink_dim()).truncate())
+                    .child(Label::new(v).text_size(px(11.5)).text_color(ink()).truncate()),
+            );
+        }
+
+        let graph = div().w_full().h(px(240.)).rounded(px(10.))
+            .bg(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.04 })
+            .border_1().border_color(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 })
+            .overflow_hidden()
+            .child(self.perf_canvas(series, scale_max));
+
+        // Suggestion 6: per-core sparkline grid under the main graph (CPU view only).
+        let cores_cols = 8usize;
+        let show_cores = self.perf_view == PerfMetric::Cpu && !self.perf_hist_cores.is_empty();
+        let n_cores = self.perf_hist_cores.back().map(|v| v.len()).unwrap_or(0);
+        let core_rows = if show_cores { (n_cores + cores_cols - 1) / cores_cols } else { 0 };
+        let grid_h = core_rows as f32 * 40.0;
+        let cores_section = if show_cores {
+            let hist: Vec<Vec<f32>> = self.perf_hist_cores.iter().cloned().collect();
+            div().v_flex().gap(px(6.))
+                .child(Label::new(self.t("Logical processors")).text_size(px(11.5)).text_color(ink_dim()))
+                .child(self.perf_cores_canvas(hist, cores_cols))
+        } else {
+            div()
+        };
+
+        let body = div().v_flex().flex_1().px(px(14.)).pt(px(8.)).gap(px(10.))
+            .child(nav)
+            .child(
+                div().h_flex().gap(px(12.))
+                    .child(div().flex_1().v_flex().gap(px(6.))
+                        .child(div().flex().items_end().gap(px(8.))
+                            .child(Label::new(value_text).text_size(px(26.)).text_color(ink()))
+                            .child(Label::new(sub_text).text_size(px(11.5)).text_color(ink_dim())))
+                        .child(graph)
+                        .child(cores_section))
+                    .child(info),
+            );
+        // One screenful normally; scroll_area keeps short windows usable.
+        let content_h = 360.0 + if show_cores { grid_h + 24.0 } else { 0.0 };
+        div().v_flex().flex_1()
+            .child(self.scroll_area("performance", content_h, body, cx))
+    }
+
+
     fn scroll_area(&self, key: &str, content_h: f32, inner: Div, cx: &mut Context<Self>) -> impl IntoElement {
         let vh = self.viewport_h.max(120.0);
         let max_off = (content_h - vh).max(0.0);
@@ -1032,6 +2071,16 @@ impl Pkiller {
 
     /// Settings / keyboard-shortcuts card — opened by the gear pinned to the rail bottom.
     /// The shortcut list mirrors `intercept_keystrokes`; combos are universal (never localized).
+    /// Header/picker label for a column key — READ/WRITE/COMMIT reuse existing locale keys.
+    fn col_label(&self, ck: &str) -> String {
+        match ck {
+            "READ" => self.t("Read"),
+            "WRITE" => self.t("Write"),
+            "COMMIT" => self.t("Committed"),
+            _ => self.t(ck),
+        }
+    }
+
     fn settings_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let scrim = div().absolute().w_full().h_full()
             .bg(scrim_bg())
@@ -1040,6 +2089,74 @@ impl Pkiller {
             this.settings_open = false;
             cx.notify();
         }));
+        // Language chips — two rows of five; native names are proper nouns (never translated).
+        let mut lang_grid = div().v_flex().mx_2().gap(px(6.));
+        for chunk in LANG_NAMES.chunks(5) {
+            let mut row = div().flex().items_center().gap(px(6.));
+            for (code, name) in chunk {
+                let active = self.l10n.lang == *code;
+                let c = code.to_string();
+                let chip = div().h(px(26.)).px(px(9.)).rounded(px(13.))
+                    .flex().items_center().justify_center()
+                    .bg(if active { accent_soft() } else { Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.05 } })
+                    .text_size(px(11.5))
+                    .text_color(if active { accent() } else { ink_dim() })
+                    .child(Label::new(name.to_string()).text_size(px(11.5)).text_color(if active { accent() } else { ink_dim() }));
+                let chip = click(chip, format!("lang_set_{}", code), cx.listener(move |this: &mut Pkiller, _, _, cx| {
+                    this.l10n.lang = c.clone();
+                    persist_lang(&c);
+                    cx.notify();
+                }));
+                row = row.child(chip);
+            }
+            lang_grid = lang_grid.child(row);
+        }
+
+        // Theme chips — Glass rendering arrives in a future update; the choice persists now.
+        let mut theme_row = div().flex().items_center().gap(px(6.)).mx_2();
+        for (key, label) in [("dark", self.t("Dark")), ("glass", self.t("Glass"))] {
+            let active = self.theme == key;
+            let k = key.to_string();
+            let chip = div().h(px(26.)).px(px(12.)).rounded(px(13.))
+                .flex().items_center().justify_center()
+                .bg(if active { accent_soft() } else { Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.05 } })
+                .text_size(px(11.5))
+                .text_color(if active { accent() } else { ink_dim() })
+                .child(Label::new(label).text_size(px(11.5)).text_color(if active { accent() } else { ink_dim() }));
+            let chip = click(chip, format!("theme_set_{}", key), cx.listener(move |this: &mut Pkiller, _, window: &mut Window, cx| {
+                this.theme = k.clone();
+                save_theme(&k);
+                // Theme chips act as Background-slider presets; appearance follows the alpha.
+                // With the real glass engine behind, a light wash (35) keeps the glass clearly visible.
+                this.bg_opacity = if k == "glass" { 35.0 } else { 96.0 };
+                window.set_background_appearance(appearance_for_bg(this.bg_opacity));
+                save_win_style(this.aot, this.opacity_pct, this.bg_opacity);
+                cx.notify();
+            }));
+            theme_row = theme_row.child(chip);
+        }
+
+        // Column visibility chips — ✓ = shown; click toggles, choice persists in layout.json.
+        let mut col_grid = div().flex().items_center().gap(px(6.)).mx_2().flex_wrap();
+        for ck in self.col_order.iter() {
+            let visible = !self.col_hidden.contains(ck.as_str());
+            let k = ck.clone();
+            let label = self.col_label(ck);
+            let chip = div().h(px(26.)).px(px(10.)).rounded(px(13.))
+                .flex().items_center().justify_center()
+                .bg(if visible { accent_soft() } else { Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.05 } })
+                .text_size(px(11.5))
+                .text_color(if visible { accent() } else { ink_dim() })
+                .child(Label::new(format!("{}{}", if visible { "✓ " } else { "" }, label)).text_size(px(11.5)).text_color(if visible { accent() } else { ink_dim() }));
+            let chip = click(chip, format!("col_toggle_{}", k), cx.listener(move |this: &mut Pkiller, _, _, cx| {
+                if this.col_hidden.contains(&k) { this.col_hidden.remove(&k); }
+                else { this.col_hidden.insert(k.clone()); }
+                save_col_hidden(&this.col_hidden);
+                cx.notify();
+            }));
+            col_grid = col_grid.child(chip);
+        }
+
         let rows: [(String, &str); 5] = [
             (self.t("End selected app(s)"), "Del"),
             (self.t("Preview selected app"), "Space"),
@@ -1047,9 +2164,170 @@ impl Pkiller {
             (self.t("Command palette"), "Ctrl+Shift+P"),
             (self.t("Close dialogs & overlays"), "Esc"),
         ];
-        let mut card = div().v_flex().w(px(430.)).rounded(px(12.)).bg(card_bg()).py(px(6.))
+        // Suggestion 7: always-on-top toggle + opacity slider (click/drag the bar; drag
+        // state comes free from MouseMoveEvent.pressed_button — self-heals on out-window release).
+        let win_header = div().px_3().pt(px(10.)).pb(px(4.))
+            .child(Label::new(self.t("Window")).text_size(px(13.5)).text_color(ink()));
+        let aot_chip = div().h(px(26.)).px(px(10.)).rounded(px(13.))
+            .flex().items_center().justify_center()
+            .bg(if self.aot { accent_soft() } else { Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.05 } })
+            .child(Label::new(self.t("Always on top")).text_size(px(11.5))
+                .text_color(if self.aot { accent() } else { ink_dim() }));
+        let aot_chip = click(aot_chip, "set_aot", cx.listener(|this: &mut Pkiller, _, window: &mut Window, cx| {
+            this.aot = !this.aot;
+            this.apply_win_style(window);
+            save_win_style(this.aot, this.opacity_pct, this.bg_opacity);
+            cx.notify();
+        }));
+        let fill_frac = ((self.opacity_pct - OPACITY_MIN) / (100.0 - OPACITY_MIN)).clamp(0.0, 1.0);
+        let op_bar = div().w(px(OPACITY_TRACK_W)).h(px(6.)).flex()
+            .child(div().w(px(OPACITY_TRACK_W * fill_frac)).h(px(6.)).rounded(px(3.)).bg(accent()))
+            .child(div().flex_1().h(px(6.)).rounded(px(3.)).bg(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }));
+        // Label lives on the chip row, NOT beside the bar: justify_center would center the
+        // [bar+label] pair and shift the bar off the deterministic click math
+        // (bar_left = win_w/2 - 110 requires the bar alone centered in the padded content).
+        let op_label = Label::new(format!("{:.0}%", self.opacity_pct)).text_size(px(11.)).text_color(ink_dim());
+        let op_row = div().py(px(6.)).flex().items_center().justify_center()
+            .child(op_bar);
+        let op_row = click(op_row, "opacity_track", cx.listener(|_this: &mut Pkiller, _, _, cx| {
+            cx.stop_propagation();
+        }))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut Pkiller, ev: &MouseDownEvent, window: &mut Window, cx| {
+                let bar_left = (this.win_w - 430.0) / 2.0 + 105.0;
+                let frac = ((f32::from(ev.position.x) - bar_left) / OPACITY_TRACK_W).clamp(0.0, 1.0);
+                this.opacity_pct = (OPACITY_MIN + (100.0 - OPACITY_MIN) * frac).round();
+                this.apply_win_style(window);
+                save_win_style(this.aot, this.opacity_pct, this.bg_opacity);
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(move |this: &mut Pkiller, ev: &MouseMoveEvent, window: &mut Window, cx| {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    let bar_left = (this.win_w - 430.0) / 2.0 + 105.0;
+                    let frac = ((f32::from(ev.position.x) - bar_left) / OPACITY_TRACK_W).clamp(0.0, 1.0);
+                    this.opacity_pct = (OPACITY_MIN + (100.0 - OPACITY_MIN) * frac).round();
+                    this.apply_win_style(window);
+                    save_win_style(this.aot, this.opacity_pct, this.bg_opacity);
+                    cx.notify();
+                }
+            }));
+        // Background slider (the Liquid Glass control): 0 = no base fill at all — only the
+        // structural lines and the desktop show through; 100 = solid dark. Same centered-track
+        // click math as the opacity bar (x-only, so stacking rows needs no extra geometry).
+        let bg_fill = (self.bg_opacity / 100.0).clamp(0.0, 1.0);
+        let bg_bar = div().w(px(OPACITY_TRACK_W)).h(px(6.)).flex()
+            .child(div().w(px(OPACITY_TRACK_W * bg_fill)).h(px(6.)).rounded(px(3.)).bg(accent()))
+            .child(div().flex_1().h(px(6.)).rounded(px(3.)).bg(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }));
+        let bg_pct = Label::new(format!("{:.0}%", self.bg_opacity)).text_size(px(11.)).text_color(ink_dim());
+        let bg_head = div().flex().items_center().gap(px(8.))
+            .child(Label::new(self.t("Background")).text_size(px(11.5)).text_color(ink_dim()))
+            .child(bg_pct);
+        let bg_row = div().py(px(6.)).flex().items_center().justify_center()
+            .child(bg_bar);
+        let bg_row = click(bg_row, "bg_track", cx.listener(|_this: &mut Pkiller, _, _, cx| {
+            cx.stop_propagation();
+        }))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut Pkiller, ev: &MouseDownEvent, window: &mut Window, cx| {
+                let bar_left = (this.win_w - 430.0) / 2.0 + 105.0;
+                let frac = ((f32::from(ev.position.x) - bar_left) / OPACITY_TRACK_W).clamp(0.0, 1.0);
+                this.bg_opacity = (100.0 * frac).round();
+                window.set_background_appearance(appearance_for_bg(this.bg_opacity));
+                save_win_style(this.aot, this.opacity_pct, this.bg_opacity);
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(move |this: &mut Pkiller, ev: &MouseMoveEvent, window: &mut Window, cx| {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    let bar_left = (this.win_w - 430.0) / 2.0 + 105.0;
+                    let frac = ((f32::from(ev.position.x) - bar_left) / OPACITY_TRACK_W).clamp(0.0, 1.0);
+                    this.bg_opacity = (100.0 * frac).round();
+                    window.set_background_appearance(appearance_for_bg(this.bg_opacity));
+                    save_win_style(this.aot, this.opacity_pct, this.bg_opacity);
+                    cx.notify();
+                }
+            }));
+        // Glass look sliders (B): frost / tint / refraction / saturation, 0-100 each,
+        // live to the engine + persisted. Compact single row per param: label(88) + bar(220)
+        // + percent; x-only click math like the others — bar_left = card_left + 12 + 88 + 8.
+        let mut look_rows: Vec<Div> = Vec::new();
+        for (pk, label, val) in [
+            ("frost", self.t("Frost"), self.look_frost),
+            ("tint", self.t("Tint"), self.look_tint),
+            ("refraction", self.t("Refraction"), self.look_refraction),
+            ("saturation", self.t("Saturation"), self.look_saturation),
+        ] {
+            let fill = (val / 100.0).clamp(0.0, 1.0);
+            let bar = div().w(px(OPACITY_TRACK_W)).h(px(6.)).flex()
+                .child(div().w(px(OPACITY_TRACK_W * fill)).h(px(6.)).rounded(px(3.)).bg(accent()))
+                .child(div().flex_1().h(px(6.)).rounded(px(3.)).bg(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }));
+            let pct = Label::new(format!("{:.0}%", val)).text_size(px(11.)).text_color(ink_dim());
+            let row = div().flex().items_center().gap(px(8.))
+                .child(div().w(px(88.)).child(Label::new(label).text_size(px(11.5)).text_color(ink_dim())))
+                .child(bar)
+                .child(div().w(px(40.)).flex().justify_end().child(pct));
+            let row = click(row, format!("look_track_{}", pk), cx.listener(|_this: &mut Pkiller, _, _, cx| {
+                cx.stop_propagation();
+            }))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut Pkiller, ev: &MouseDownEvent, _, cx| {
+                    let bar_left = (this.win_w - 430.0) / 2.0 + 108.0;
+                    let frac = ((f32::from(ev.position.x) - bar_left) / OPACITY_TRACK_W).clamp(0.0, 1.0);
+                    let v = (100.0 * frac).round();
+                    match pk {
+                        "frost" => this.look_frost = v,
+                        "tint" => this.look_tint = v,
+                        "refraction" => this.look_refraction = v,
+                        _ => this.look_saturation = v,
+                    }
+                    rf_glass::set_look(rf_glass::LookParams {
+                        frost: this.look_frost, tint: this.look_tint,
+                        refraction: this.look_refraction, saturation: this.look_saturation,
+                    });
+                    save_look(&[this.look_frost, this.look_tint, this.look_refraction, this.look_saturation]);
+                    cx.notify();
+                }))
+                .on_mouse_move(cx.listener(move |this: &mut Pkiller, ev: &MouseMoveEvent, _, cx| {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let bar_left = (this.win_w - 430.0) / 2.0 + 108.0;
+                        let frac = ((f32::from(ev.position.x) - bar_left) / OPACITY_TRACK_W).clamp(0.0, 1.0);
+                        let v = (100.0 * frac).round();
+                        match pk {
+                            "frost" => this.look_frost = v,
+                            "tint" => this.look_tint = v,
+                            "refraction" => this.look_refraction = v,
+                            _ => this.look_saturation = v,
+                        }
+                        rf_glass::set_look(rf_glass::LookParams {
+                            frost: this.look_frost, tint: this.look_tint,
+                            refraction: this.look_refraction, saturation: this.look_saturation,
+                        });
+                        save_look(&[this.look_frost, this.look_tint, this.look_refraction, this.look_saturation]);
+                        cx.notify();
+                    }
+                }));
+            look_rows.push(row);
+        }
+        let chip_row = div().flex().items_center().gap(px(8.)).child(aot_chip).child(op_label);
+        let win_row = div().px_3().v_flex().gap(px(6.)).child(chip_row).child(op_row).child(bg_head).child(bg_row).children(look_rows);
+
+        let mut card = div().v_flex().w(px(430.)).rounded(px(12.)).bg(card_bg())
+            .border_1().border_color(card_rim()).py(px(6.))
             .child(
                 div().px_3().pt(px(8.)).pb(px(4.))
+                    .child(Label::new(self.t("Language")).text_size(px(13.5)).text_color(ink())),
+            )
+            .child(lang_grid)
+            .child(
+                div().px_3().pt(px(10.)).pb(px(4.))
+                    .child(Label::new(self.t("Theme")).text_size(px(13.5)).text_color(ink())),
+            )
+            .child(theme_row)
+            .child(
+                div().px_3().pt(px(10.)).pb(px(4.))
+                    .child(Label::new(self.t("Columns")).text_size(px(13.5)).text_color(ink())),
+            )
+            .child(col_grid)
+            .child(win_header)
+            .child(win_row)
+            .child(
+                div().px_3().pt(px(10.)).pb(px(4.))
                     .child(Label::new(self.t("Keyboard shortcuts")).text_size(px(13.5)).text_color(ink())),
             );
         for (action, combo) in rows {
@@ -1098,6 +2376,7 @@ impl Pkiller {
             ViewKind::Startup => root = root.child(self.startup_content(cx)),
             ViewKind::Users => root = root.child(self.users_content(cx)),
             ViewKind::Services => root = root.child(self.services_content(cx)),
+            ViewKind::Performance => root = root.child(self.performance_content(cx)),
         }
         root
     }
@@ -1108,18 +2387,107 @@ impl Pkiller {
         // Active saved view (palette-applied preset); None = unfiltered.
         let view = self.active_view.and_then(|i| VIEW_PRESETS.get(i));
 
+        // Totals line above the header: summed CPU + memory of the FILTERED groups (what you
+        // see is what adds up) + system-wide network rate from the latest perf sample.
+        let filtered: Vec<&AppGroup> = self.groups.iter()
+            .filter(|g| matches_search(g, &query) && matches_view(g, view))
+            .collect();
+        let cpu_sum: f64 = filtered.iter().map(|g| g.cpu_percent).sum();
+        let mem_sum_mb: f64 = filtered.iter()
+            .map(|g| MetricsAggregator::working_set_mb(g.working_set_bytes) as f64)
+            .sum();
+        let net_mbps = self.perf.as_ref().map(|p| p.net_rx_mbps + p.net_tx_mbps).unwrap_or(0.0);
+        let totals = div().h(px(30.)).w_full().flex().items_center().px(px(14.))
+            .text_size(px(11.5)).text_color(ink_dim())
+            .child(Label::new(self.t_fmt3(
+                "{0} CPU | {1} Memory | {2} network",
+                &format!("{:.0}%", cpu_sum),
+                &format!("{:.0} MB", mem_sum_mb),
+                &format!("{:.1} Mb/s", net_mbps),
+            )).text_size(px(11.5)).text_color(ink_dim()));
+
         // Fixed header above the scroll region (prototype's sticky header): uppercase, with
         // Name/CPU/Memory sortable — click toggles direction, arrow shows the active one.
+        // Data-column headers follow col_order: body-drag reorders (hover-swap), the thin
+        // right-edge handle resizes; release persists both to layout.json. NAME stays flex_1.
+        let mut data_header = div().flex().items_center().gap_2();
+        for ck in self.col_order.iter() {
+            if self.col_hidden.contains(ck.as_str()) { continue; }
+            let w = self.col_widths.get(ck).copied().unwrap_or(96.0);
+            let label_cell: Div = match ck.as_str() {
+                "CPU" => self.sort_cell("CPU", SortMetric::Cpu, Some(w), cx),
+                "MEMORY" => self.sort_cell("MEMORY", SortMetric::Memory, Some(w), cx),
+                _ => div().flex().items_center().justify_end().child(Label::new(self.col_label(ck))),
+            };
+            let k = ck.clone();
+            let k_move = ck.clone();
+            let k_handle = ck.clone();
+            let cell = div().w(px(w)).h_full().relative()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut Pkiller, ev: &MouseDownEvent, _, cx| {
+                    this.col_drag = Some(ColDrag {
+                        key: k.clone(), resize: false,
+                        start_x: f32::from(ev.position.x), start_w: 0.0,
+                        last_x: f32::from(ev.position.x), moved: 0.0,
+                    });
+                    cx.notify();
+                }))
+                .on_mouse_move(cx.listener(move |this: &mut Pkiller, ev: &MouseMoveEvent, _, cx| {
+                    let Some(d) = this.col_drag.as_mut() else { return; };
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.col_drag = None; // released outside — self-heal
+                        cx.notify();
+                        return;
+                    }
+                    let x = f32::from(ev.position.x);
+                    d.moved += (x - d.last_x).abs();
+                    d.last_x = x;
+                    if d.resize {
+                        let nw = (d.start_w + (x - d.start_x)).clamp(56.0, 320.0);
+                        this.col_widths.insert(d.key.clone(), nw);
+                    } else if d.moved > 4.0 && d.key != *k_move {
+                        // Hover-swap: the cell under the cursor trades places with the dragged one.
+                        if let (Some(a), Some(b)) = (
+                            this.col_order.iter().position(|x| x == &d.key),
+                            this.col_order.iter().position(|x| x == k_move.as_str()),
+                        ) {
+                            if a != b { this.col_order.swap(a, b); }
+                        }
+                    }
+                    cx.notify();
+                }))
+                .child(label_cell)
+                .child(
+                    div().absolute().top(px(0.)).bottom(px(0.)).right(px(0.)).w(px(6.))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut Pkiller, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.col_drag = Some(ColDrag {
+                                key: k_handle.clone(), resize: true,
+                                start_x: f32::from(ev.position.x),
+                                start_w: this.col_widths.get(&k_handle).copied().unwrap_or(96.0),
+                                last_x: f32::from(ev.position.x), moved: 0.0,
+                            });
+                            cx.notify();
+                        })),
+                );
+            data_header = data_header.child(cell);
+        }
+
         let header = div().h(px(34.)).w_full().flex().items_center().gap_2().px(px(14.))
             .text_size(px(10.5)).text_color(ink_faint())
+            .on_mouse_up(MouseButton::Left, cx.listener(|this: &mut Pkiller, _, _, cx| {
+                if let Some(d) = this.col_drag.take() {
+                    if d.moved > 4.0 {
+                        this.just_col_dragged = true; // eat the sort click that ends the drag
+                        save_col_prefs(&this.col_order, &this.col_widths);
+                    }
+                    cx.notify();
+                }
+            }))
             .child(div().w(px(16.))) // checkbox column spacer
             .child(div().w(px(22.))) // chevron column spacer
             .child(div().w(px(20.))) // app-icon column spacer
             .child(self.sort_cell("NAME", SortMetric::Name, None, cx))
-            .child(div().w(px(84.)).flex().justify_end().child(Label::new(self.t("PROCS"))))
-            .child(self.sort_cell("CPU", SortMetric::Cpu, Some(92.), cx))
-            .child(self.sort_cell("MEMORY", SortMetric::Memory, Some(104.), cx))
-            .child(div().w(px(104.)).flex().justify_end().child(Label::new(self.t("DISK"))))
+            .child(data_header)
             .child(div().w(px(40.)));
 
         let mut list = div().v_flex().w_full();
@@ -1130,21 +2498,21 @@ impl Pkiller {
         if self.groups.is_empty() && query.is_empty() {
             list = list.child(
                 div().p_4().text_size(px(12.5)).text_color(ink_dim())
-                    .child(Label::new(self.t("Collecting processes…"))),
+                    .child(Label::new(self.t("Collecting processes…")).text_size(px(12.5)).text_color(ink_dim())),
             );
         } else if !query.is_empty()
             && self.groups.iter().all(|g| !matches_search(g, &query))
         {
             list = list.child(
                 div().p_4().text_size(px(12.5)).text_color(ink_dim())
-                    .child(Label::new(self.t_fmt("No apps match “{0}”.", &query, ""))),
+                    .child(Label::new(self.t_fmt("No apps match “{0}”.", &query, "")).text_size(px(12.5)).text_color(ink_dim())),
             );
         } else if view.is_some()
             && self.groups.iter().all(|g| !(matches_search(g, &query) && matches_view(g, view)))
         {
             list = list.child(
                 div().p_4().text_size(px(12.5)).text_color(ink_dim())
-                    .child(Label::new(self.t("No apps in this view."))),
+                    .child(Label::new(self.t("No apps in this view.")).text_size(px(12.5)).text_color(ink_dim())),
             );
         }
 
@@ -1155,6 +2523,8 @@ impl Pkiller {
             let multi = g.processes.len() > 1;
             let mem_mb = MetricsAggregator::working_set_mb(g.working_set_bytes);
             let rate_mbs = self.io_rate.get(&key).copied().unwrap_or(0.0) / 1_048_576.0;
+            let read_mbs = self.io_read_rate.get(&key).copied().unwrap_or(0.0) / 1_048_576.0;
+            let write_mbs = self.io_write_rate.get(&key).copied().unwrap_or(0.0) / 1_048_576.0;
             let initial = g
                 .display_name
                 .chars()
@@ -1188,7 +2558,7 @@ impl Pkiller {
                 let c = div().w(px(22.)).h(px(22.)).rounded(px(5.))
                     .flex().items_center().justify_center()
                     .text_size(px(11.)).text_color(ink_dim())
-                    .child(Label::new(if expanded { "▾" } else { "▸" }));
+                    .child(Label::new(if expanded { "▾" } else { "▸" }).text_size(px(11.)).text_color(ink_dim()));
                 click(c, format!("chev_{}", chev_key), cx.listener(move |this: &mut Pkiller, _, window, cx| {
                     cx.stop_propagation();
                     this.toggle_expand(chev_key.clone(), window, cx);
@@ -1222,27 +2592,60 @@ impl Pkiller {
             };
 
             let row_key = key.clone();
-            let row = div().h(px(38.)).w_full().flex().items_center().gap_2().px(px(14.)).rounded(px(6.))
+            let mut row = div().h(px(38.)).w_full().flex().items_center().gap_2().px(px(14.)).rounded(px(6.))
                 .bg(if selected { selected_bg() } else { transparent() })
                 .child(div().h_full().flex().items_center().child(cb))
                 .child(chev)
                 .child(div().h_full().flex().items_center().child(appicon))
-                .child(div().flex_1().truncate().text_size(px(12.5)).text_color(ink()).child(Label::new(g.display_name.clone())))
-                .child(div().w(px(84.)).flex().justify_end().text_size(px(12.)).text_color(ink_dim())
-                    .child(Label::new(format!("{}", g.process_count()))))
-                .child(div().w(px(92.)).flex().justify_end().text_size(px(12.))
-                    .text_color(if g.cpu_percent > 25.0 { ink() } else { ink_dim() })
-                    .child(Label::new(format!("{:.1}%", g.cpu_percent))))
-                .child(div().w(px(104.)).flex().justify_end().text_size(px(12.))
-                    .text_color(if mem_mb > 800.0 { ink() } else { ink_dim() })
-                    .child(Label::new(format!("{:.0} MB", mem_mb))))
-                .child(div().w(px(104.)).flex().justify_end().text_size(px(12.)).text_color(ink_dim())
-                    .child(Label::new(format!("{:.1} MB/s", rate_mbs))))
-                .child(end_cell);
-            let row = click(row, format!("row_{}", row_key), cx.listener(move |this: &mut Pkiller, _, _, cx| {
-                this.toggle_select(row_key.clone());
-                cx.notify();
-            }));
+                .child(div().flex_1().truncate().text_size(px(12.5)).text_color(ink()).child(Label::new(g.display_name.clone())));
+            // Data cells follow the user's column order + widths (header drag persists both).
+            for ck in self.col_order.iter() {
+                if self.col_hidden.contains(ck.as_str()) { continue; }
+                let w = self.col_widths.get(ck).copied().unwrap_or(96.0);
+                let cell: Div = match ck.as_str() {
+                    "CPU" => div().w(px(w)).h(px(26.)).flex().items_center().justify_end().rounded(px(6.))
+                        .bg(heat_bg(g.cpu_percent)).text_size(px(12.))
+                        .text_color(if g.cpu_percent > 25.0 { ink() } else { ink_dim() })
+                        .child(Label::new(format!("{:.1}%", g.cpu_percent))),
+                    "MEMORY" => div().w(px(w)).h(px(26.)).flex().items_center().justify_end().rounded(px(6.))
+                        .bg(heat_bg(self.perf.as_ref().map(|p| if p.mem_total_mb > 0.0 { mem_mb / p.mem_total_mb * 100.0 } else { 0.0 }).unwrap_or(0.0)))
+                        .text_size(px(12.))
+                        .text_color(if mem_mb > 800.0 { ink() } else { ink_dim() })
+                        .child(Label::new(format!("{:.0} MB", mem_mb))),
+                    "PROCS" => div().w(px(w)).flex().justify_end().text_size(px(12.)).text_color(ink_dim())
+                        .child(Label::new(format!("{}", g.process_count()))),
+                    "READ" => div().w(px(w)).flex().justify_end().text_size(px(12.)).text_color(ink_dim())
+                        .child(Label::new(format!("{:.1} MB/s", read_mbs))),
+                    "WRITE" => div().w(px(w)).flex().justify_end().text_size(px(12.)).text_color(ink_dim())
+                        .child(Label::new(format!("{:.1} MB/s", write_mbs))),
+                    "COMMIT" => div().w(px(w)).flex().justify_end().text_size(px(12.)).text_color(ink_dim())
+                        .child(Label::new(format!("{:.0} MB", MetricsAggregator::working_set_mb(g.private_bytes)))),
+                    _ => div().w(px(w)).flex().justify_end().text_size(px(12.)).text_color(ink_dim())
+                        .child(Label::new(format!("{:.1} MB/s", rate_mbs))),
+                };
+                row = row.child(cell);
+            }
+            let row = row.child(end_cell);
+            // Left selects; right opens the context menu at the cursor (anchored
+            // to the trigger). Aux clicks dispatch separately in gpui — see click_aux.
+            let rc_key = key.clone();
+            let rc_name = g.display_name.clone();
+            let rc_path = g.processes.iter().find_map(|p| p.image_path.clone());
+            let row = click_aux(row, format!("row_{}", row_key),
+                cx.listener(move |this: &mut Pkiller, _, _, cx| {
+                    this.toggle_select(row_key.clone());
+                    cx.notify();
+                }),
+                cx.listener(move |this: &mut Pkiller, ev: &ClickEvent, _, cx| {
+                    if !ev.is_right_click() { return; }
+                    let pos = ev.mouse_position();
+                    this.ctx_menu = Some(CtxMenu {
+                        key: rc_key.clone(), name: rc_name.clone(), path: rc_path.clone(),
+                        x: pos.map(|p| f32::from(p.x)).unwrap_or(400.0),
+                        y: pos.map(|p| f32::from(p.y)).unwrap_or(200.0),
+                    });
+                    cx.notify();
+                }));
 
             let mut block = div().v_flex().w_full().child(row);
             content_h += 38.;
@@ -1262,12 +2665,12 @@ impl Pkiller {
                     kids = kids.child(
                         div().h(px(30.)).w_full().flex().items_center().gap_2().pl(px(64.)).pr(px(14.))
                             .text_size(px(11.5)).text_color(ink_dim())
-                            .child(div().flex_1().truncate().child(Label::new(p.name.clone())))
-                            .child(div().w(px(92.)).flex().justify_end().child(Label::new(format!("{:.1}%", p.cpu_percent))))
+                            .child(div().flex_1().truncate().child(Label::new(p.name.clone()).text_size(px(11.5)).text_color(ink_dim())))
+                            .child(div().w(px(92.)).flex().justify_end().child(Label::new(format!("{:.1}%", p.cpu_percent)).text_size(px(11.5)).text_color(ink_dim())))
                             .child(div().w(px(104.)).flex().justify_end().child(Label::new(format!(
                                 "{:.0} MB",
                                 MetricsAggregator::working_set_mb(p.working_set_bytes)
-                            ))))
+                            )).text_size(px(11.5)).text_color(ink_dim())))
                             .child(div().w(px(104.))),
                     );
                 }
@@ -1276,7 +2679,7 @@ impl Pkiller {
             list = list.child(block);
         }
 
-        div().v_flex().flex_1().child(header).child(self.scroll_area("processes", content_h, list, cx))
+        div().v_flex().flex_1().child(totals).child(header).child(self.scroll_area("processes", content_h, list, cx))
     }
 
     /// Sortable header cell (prototype's th): click cycles direction; the active column shows
@@ -1298,12 +2701,16 @@ impl Pkiller {
         };
         let cell = div().flex().items_center()
             .text_color(if active { ink_dim() } else { ink_faint() })
-            .child(Label::new(format!("{}{}", label, arrow)));
+            .child(Label::new(format!("{}{}", label, arrow)).text_color(if active { ink_dim() } else { ink_faint() }));
         let cell = match width {
             Some(w) => cell.w(px(w)).justify_end(),
             None => cell.flex_1(),
         };
         click(cell, format!("sort_{}", label), cx.listener(move |this: &mut Pkiller, _, _, cx| {
+            if this.just_col_dragged {
+                this.just_col_dragged = false; // the drag's own mouseup — not a sort intent
+                return;
+            }
             let dir = if this.sort.metric == metric
                 && this.sort.direction == SortDirection::Descending
             {
@@ -1320,15 +2727,26 @@ impl Pkiller {
     fn details_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search_query(cx);
 
-        // Fixed header (prototype cols-det): PID | NAME | STATUS | CPU | MEMORY | DISK.
+        // Fixed header (prototype cols-det): PID | NAME | STATUS | CPU | MEMORY | DISK | Tree.
+        let tree_chip = div().h(px(22.)).px(px(8.)).rounded(px(5.))
+            .flex().items_center().justify_center()
+            .bg(if self.details_tree { accent_soft() } else { Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.05 } })
+            .child(Label::new(self.t("Tree")).text_size(px(10.5))
+                .text_color(if self.details_tree { accent() } else { ink_dim() }));
+        let tree_chip = click(tree_chip, "details_tree_toggle", cx.listener(|this: &mut Pkiller, _, _, cx| {
+            this.details_tree = !this.details_tree;
+            save_details_tree(this.details_tree);
+            cx.notify();
+        }));
         let header = div().h(px(34.)).w_full().flex().items_center().gap_2().px(px(14.))
             .text_size(px(10.5)).text_color(ink_faint())
-            .child(div().w(px(76.)).child(Label::new(self.t("PID"))))
-            .child(div().flex_1().child(Label::new(self.t("NAME"))))
-            .child(div().w(px(100.)).child(Label::new(self.t("STATUS"))))
-            .child(div().w(px(92.)).flex().justify_end().child(Label::new(self.t("CPU"))))
-            .child(div().w(px(104.)).flex().justify_end().child(Label::new(self.t("MEMORY"))))
-            .child(div().w(px(104.)).flex().justify_end().child(Label::new(self.t("DISK"))));
+            .child(div().w(px(76.)).child(Label::new(self.t("PID")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().flex_1().child(Label::new(self.t("NAME")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().w(px(100.)).child(Label::new(self.t("STATUS")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().w(px(92.)).flex().justify_end().child(Label::new(self.t("CPU")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().w(px(104.)).flex().justify_end().child(Label::new(self.t("MEMORY")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().w(px(104.)).flex().justify_end().child(Label::new(self.t("DISK")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().w(px(52.)).flex().justify_end().child(tree_chip));
 
         let mut list = div().v_flex().w_full();
         let mut content_h = 0f32;
@@ -1336,11 +2754,23 @@ impl Pkiller {
         if !self.flat.is_empty() && !self.flat.iter().any(|p| details_matches(p, &query, &self.pid_group)) {
             list = list.child(
                 div().p_4().text_size(px(12.5)).text_color(ink_dim())
-                    .child(Label::new(self.t_fmt("No processes match “{0}”.", &query, ""))),
+                    .child(Label::new(self.t_fmt("No processes match “{0}”.", &query, "")).text_size(px(12.5)).text_color(ink_dim())),
             );
         }
 
-        for p in self.flat.iter().filter(|p| details_matches(p, &query, &self.pid_group)) {
+        // Suggestion 5: hierarchy mode (DFS order + indent) when enabled and not searching;
+        // search falls back to the flat filtered list (hierarchy context would be lost anyway).
+        let ordered: Vec<(usize, usize)> = if self.details_tree && query.is_empty() {
+            pk_core::tree_order(&self.flat)
+        } else {
+            self.flat.iter().enumerate()
+                .filter(|(_, p)| details_matches(p, &query, &self.pid_group))
+                .map(|(i, _)| (i, 0usize))
+                .collect()
+        };
+
+        for (idx, depth) in ordered {
+            let p = &self.flat[idx];
             content_h += 38.;
             let mem_mb = MetricsAggregator::working_set_mb(p.working_set_bytes);
             let rate_mbs = self.io_rate_pid.get(&p.pid).copied().unwrap_or(0.0) / 1_048_576.0;
@@ -1359,6 +2789,7 @@ impl Pkiller {
                 div().h(px(38.)).w_full().flex().items_center().gap_2().px(px(14.))
                     .child(div().w(px(76.)).text_size(px(12.)).text_color(ink_faint())
                         .child(Label::new(p.pid.to_string())))
+                    .child(div().w(px(depth as f32 * 14.0)))
                     .child(div().h_full().flex().items_center().child(appicon))
                     .child(div().flex_1().truncate().text_size(px(12.5)).text_color(ink()).child(Label::new(p.name.clone())))
                     .child(div().w(px(100.)).text_size(px(11.5))
@@ -1385,17 +2816,17 @@ impl Pkiller {
 
         let header = div().h(px(34.)).w_full().flex().items_center().gap_2().px(px(14.))
             .text_size(px(10.5)).text_color(ink_faint())
-            .child(div().flex_1().child(Label::new(self.t("STARTUP APP"))))
-            .child(div().flex_1().child(Label::new(self.t("COMMAND"))))
-            .child(div().w(px(150.)).flex().justify_end().child(Label::new(self.t("LOCATION"))))
-            .child(div().w(px(64.)).flex().justify_end().child(Label::new(self.t("ENABLED"))));
+            .child(div().flex_1().child(Label::new(self.t("STARTUP APP")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().flex_1().child(Label::new(self.t("COMMAND")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().w(px(150.)).flex().justify_end().child(Label::new(self.t("LOCATION")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().w(px(64.)).flex().justify_end().child(Label::new(self.t("ENABLED")).text_size(px(10.5)).text_color(ink_faint())));
 
         let mut list = div().v_flex().w_full();
         let mut content_h = 0f32;
         match &self.startup {
             None => list = list.child(
                 div().p_4().text_size(px(12.5)).text_color(ink_dim())
-                    .child(Label::new(self.t("Collecting startup entries…"))),
+                    .child(Label::new(self.t("Collecting startup entries…")).text_size(px(12.5)).text_color(ink_dim())),
             ),
             Some(entries) => {
                 let filtered: Vec<&StartupEntry> = entries.iter()
@@ -1410,7 +2841,7 @@ impl Pkiller {
                                 self.t("No startup entries found.")
                             } else {
                                 self.t_fmt("No startup entries match “{0}”.", &query, "")
-                            })),
+                            }).text_size(px(12.5)).text_color(ink_dim())),
                     );
                 }
                 for e in filtered {
@@ -1421,7 +2852,7 @@ impl Pkiller {
                     // reliable approval key → show a dash instead of a switch.
                     let toggle_el: Div = if e.location == "Startup folder" {
                         div().w(px(38.)).flex().justify_end().text_size(px(12.))
-                            .text_color(ink_faint()).child(Label::new("—"))
+                            .text_color(ink_faint()).child(Label::new("—").text_size(px(12.)).text_color(ink_faint()))
                     } else {
                         let on = e.enabled;
                         let ename = e.name.clone();
@@ -1486,18 +2917,18 @@ impl Pkiller {
 
         let header = div().h(px(34.)).w_full().flex().items_center().gap_2().px(px(14.))
             .text_size(px(10.5)).text_color(ink_faint())
-            .child(div().flex_1().child(Label::new(self.t("USER"))))
-            .child(div().w(px(90.)).child(Label::new(self.t("SESSION"))))
-            .child(div().w(px(110.)).child(Label::new(self.t("STATUS"))))
-            .child(div().w(px(92.)).flex().justify_end().child(Label::new(self.t("CPU"))))
-            .child(div().w(px(104.)).flex().justify_end().child(Label::new(self.t("MEMORY"))));
+            .child(div().flex_1().child(Label::new(self.t("USER")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().w(px(90.)).child(Label::new(self.t("SESSION")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().w(px(110.)).child(Label::new(self.t("STATUS")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().w(px(92.)).flex().justify_end().child(Label::new(self.t("CPU")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().w(px(104.)).flex().justify_end().child(Label::new(self.t("MEMORY")).text_size(px(10.5)).text_color(ink_faint())));
 
         let mut list = div().v_flex().w_full();
         let mut content_h = 0f32;
         match &self.sessions {
             None => list = list.child(
                 div().p_4().text_size(px(12.5)).text_color(ink_dim())
-                    .child(Label::new(self.t("Collecting sessions…"))),
+                    .child(Label::new(self.t("Collecting sessions…")).text_size(px(12.5)).text_color(ink_dim())),
             ),
             Some(sessions) => {
                 // Highest-CPU session first (prototype default), stable for ties.
@@ -1545,19 +2976,19 @@ impl Pkiller {
         // Prototype cols-svc parity: Name | Description | Status | PID | Start type | Actions.
         let header = div().h(px(34.)).w_full().flex().items_center().gap_2().px(px(14.))
             .text_size(px(10.5)).text_color(ink_faint())
-            .child(div().w(px(200.)).child(Label::new(self.t("NAME"))))
-            .child(div().flex_1().child(Label::new(self.t("DESCRIPTION"))))
-            .child(div().w(px(110.)).child(Label::new(self.t("STATUS"))))
-            .child(div().w(px(76.)).flex().justify_end().child(Label::new(self.t("PID"))))
-            .child(div().w(px(110.)).child(Label::new(self.t("START TYPE"))))
-            .child(div().w(px(84.)).flex().justify_end().child(Label::new("")));
+            .child(div().w(px(200.)).child(Label::new(self.t("NAME")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().flex_1().child(Label::new(self.t("DESCRIPTION")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().w(px(110.)).child(Label::new(self.t("STATUS")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().w(px(76.)).flex().justify_end().child(Label::new(self.t("PID")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().w(px(110.)).child(Label::new(self.t("START TYPE")).text_size(px(10.5)).text_color(ink_faint())))
+            .child(div().w(px(84.)).flex().justify_end().child(Label::new("").text_size(px(10.5)).text_color(ink_faint())));
 
         let mut list = div().v_flex().w_full();
         let mut content_h = 0f32;
         match &self.services {
             None => list = list.child(
                 div().p_4().text_size(px(12.5)).text_color(ink_dim())
-                    .child(Label::new(self.t("Collecting services…"))),
+                    .child(Label::new(self.t("Collecting services…")).text_size(px(12.5)).text_color(ink_dim())),
             ),
             Some(svcs) => {
                 let filtered: Vec<&ServiceInfo> = svcs.iter()
@@ -1572,7 +3003,7 @@ impl Pkiller {
                                 self.t("No services found.")
                             } else {
                                 self.t_fmt("No services match “{0}”.", &query, "")
-                            })),
+                            }).text_size(px(12.5)).text_color(ink_dim())),
                     );
                 }
                 for s in filtered {
@@ -1592,7 +3023,7 @@ impl Pkiller {
                             .bg(danger_soft())
                             .flex().items_center()
                             .text_size(px(11.5)).text_color(danger())
-                            .child(Label::new(self.t("Stop")));
+                            .child(Label::new(self.t("Stop")).text_size(px(11.5)).text_color(danger()));
                         click(btn, format!("svc_stop_{}", sname),
                             cx.listener(move |this: &mut Pkiller, _, _, cx| {
                                 this.pending_op = Some(PendingOp::ServiceStop { name: sname.clone() });
@@ -1685,11 +3116,11 @@ impl Pkiller {
         let card = div().v_flex().w(px(430.)).p_5().rounded(px(12.)).bg(card_bg()).gap_3()
             .child(
                 div().text_size(px(15.)).text_color(ink())
-                    .child(Label::new(ps.title.clone())),
+                    .child(Label::new(ps.title.clone()).text_size(px(15.)).text_color(ink_dim())),
             )
             .child(
                 div().text_size(px(12.5)).text_color(ink_dim())
-                    .child(Label::new(ps.body.clone())),
+                    .child(Label::new(ps.body.clone()).text_size(px(15.)).text_color(ink_dim())),
             )
             .child(
                 div().h_flex().justify_end().gap_2()
@@ -1739,11 +3170,11 @@ impl Pkiller {
         let card = div().v_flex().w(px(430.)).p_5().rounded(px(12.)).bg(card_bg()).gap_3()
             .child(
                 div().text_size(px(15.)).text_color(ink())
-                    .child(Label::new(title)),
+                    .child(Label::new(title).text_size(px(15.)).text_color(ink_dim())),
             )
             .child(
                 div().text_size(px(12.5)).text_color(ink_dim())
-                    .child(Label::new(body_text)),
+                    .child(Label::new(body_text).text_size(px(15.)).text_color(ink_dim())),
             )
             .child(
                 div().h_flex().justify_end().gap_2()
@@ -1878,7 +3309,7 @@ impl Pkiller {
                 .flex().items_center()
                 .text_size(px(12.5))
                 .text_color(if enabled { ink() } else { ink_faint() })
-                .child(Label::new(cmd.label(self.paused, &self.l10n)));
+                .child(Label::new(cmd.label(self.paused, &self.l10n)).text_size(px(12.5)).text_color(if enabled { ink() } else { ink_faint() }));
             if enabled {
                 card = card.child(click(row, format!("pal_cmd_{i}"),
                     cx.listener(move |this: &mut Pkiller, _, window, cx| {
@@ -2308,7 +3739,19 @@ impl Render for Pkiller {
         // Manual-scroll viewport: fixed chrome is title 34 + command bar 54 + list header 34
         // + status bar 32; everything else in the list area is scrollable content.
         self.viewport_h = (f32::from(window.bounds().size.height) - 154.0).max(120.0);
-        let mut body = div().v_flex().size_full().bg(base_bg())
+        // Background-slider semantics: alpha scales the dark base from fully transparent
+        // (0 = structural lines + desktop only) to solid (100 = classic dark theme look).
+        // Adaptive wash (C): a bright wallpaper gets a stronger wash for row-text contrast,
+        // a dark one a lighter wash so more of the glass shows — subtle, clamped either way.
+        let luma_scale = match self.backdrop_lum {
+            Some(l) => (1.0 + (l - 0.45).clamp(-0.45, 0.55) * 0.5).clamp(0.78, 1.28),
+            None => 1.0,
+        };
+        let root_bg = Rgba {
+            r: 0.086, g: 0.086, b: 0.117,
+            a: (self.bg_opacity.clamp(0.0, 100.0) / 100.0 * luma_scale).clamp(0.0, 1.0),
+        };
+        let mut body = div().v_flex().size_full().bg(root_bg)
             .child(self.title_bar())
             .child(
                 div().h_flex().flex_1()
@@ -2327,7 +3770,33 @@ impl Render for Pkiller {
 
         // Settings gear: body-level absolute, bottom-left of the rail (user request).
         self.gear_top = (f32::from(window.bounds().size.height) - 62.0).max(0.0);
+        self.win_w = f32::from(window.bounds().size.width);
+        self.win_h = f32::from(window.bounds().size.height);
+        // Suggestion 7: apply persisted window style once per process (AOT/opacity survive restarts).
+        if !self.win_style_applied {
+            self.win_style_applied = true;
+            let (aot, op, bg) = load_win_style();
+            self.aot = aot;
+            self.opacity_pct = op;
+            self.bg_opacity = bg;
+            // Persisted glass look goes to the engine at once (safe with no glass yet:
+            // it applies to windows attached later).
+            let look = load_look();
+            self.look_frost = look[0];
+            self.look_tint = look[1];
+            self.look_refraction = look[2];
+            self.look_saturation = look[3];
+            rf_glass::set_look(rf_glass::LookParams {
+                frost: look[0], tint: look[1], refraction: look[2], saturation: look[3],
+            });
+            if self.aot || self.opacity_pct < 100.0 {
+                self.apply_win_style(window);
+            }
+        }
         body = body.child(self.gear_button(cx));
+        if self.ctx_menu.is_some() {
+            body = body.child(self.ctx_menu_overlay(cx));
+        }
 
         if let Some(ps) = self.pending_stop.as_ref() {
             body = body.child(self.stop_dialog(ps, cx));
@@ -2374,7 +3843,10 @@ fn main() {
             // TitleBar component base: transparent native titlebar + app-owned dragging, so the
             // custom strip (mark · PKiller · current view name) owns the top of the window.
             let mut opts = TitleBar::window_options();
-            opts.window_background = WindowBackgroundAppearance::MicaBackdrop;
+            // Backdrop follows the persisted Background slider: translucent alpha => true
+            // transparency (desktop shows through); near-solid => Mica depth. Legacy acrylic
+            // blur (Blurred) is dead on current Win11 builds for this window class.
+            opts.window_background = appearance_for_bg(load_win_style().2);
             opts.window_min_size = Some(size(px(640.), px(480.)));
             opts.window_bounds = Some(WindowBounds::Windowed(
                 load_window_bounds().unwrap_or_else(default_window_bounds),

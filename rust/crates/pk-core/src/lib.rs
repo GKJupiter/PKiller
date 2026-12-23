@@ -15,6 +15,8 @@ pub mod stop_planner;
 pub use classifier::ProcessClassifier;
 pub use cpu_sampler::CpuSampler;
 pub use grouper::AppGrouper;
+pub use model::tree_order;
+pub use model::subtree_pids;
 pub use metrics::MetricsAggregator;
 pub use model::{
     AppGroup, AppStopTarget, GracefulCloseSession, OutcomeStatus, ProcessIdentity, ProcessInfo,
