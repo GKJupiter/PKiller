@@ -36,6 +36,7 @@ use std::ffi::c_void;
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SetWindowPos(hwnd: *mut c_void, insert_after: *mut c_void, x: i32, y: i32, cx: i32, cy: i32, u_flags: u32) -> i32;
+    fn GetSystemMetrics(i: i32) -> i32;
     fn GetWindowLongPtrW(hwnd: *mut c_void, idx: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: *mut c_void, idx: i32, value: isize) -> isize;
     fn SetLayeredWindowAttributes(hwnd: *mut c_void, key: u32, alpha: u8, flags: u32) -> i32;
@@ -441,6 +442,32 @@ fn save_look(look: &[f32; 4]) {
     let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
 }
 
+/// Mini-window prefs (on/off + per-graph visibility) from layout.json. Off by default.
+fn load_mini() -> (bool, [bool; 5]) {
+    let Some(path) = layout_path() else { return (false, [true; 5]) };
+    let Ok(text) = std::fs::read_to_string(path) else { return (false, [true; 5]) };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return (false, [true; 5]) };
+    let on = v.get("mini_on").and_then(|a| a.as_bool()).unwrap_or(false);
+    let mut graphs = [true; 5];
+    if let Some(arr) = v.get("mini_graphs").and_then(|a| a.as_array()) {
+        for (i, g) in graphs.iter_mut().enumerate() {
+            if let Some(b) = arr.get(i).and_then(|a| a.as_bool()) { *g = b; }
+        }
+    }
+    (on, graphs)
+}
+
+fn save_mini(on: bool, graphs: &[bool; 5]) {
+    let Some(path) = layout_path() else { return };
+    let mut v = std::fs::read_to_string(&path).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    v["mini_on"] = serde_json::json!(on);
+    v["mini_graphs"] = serde_json::json!(graphs);
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
 fn load_tab_order() -> Vec<String> {
     let mut order: Vec<String> = Vec::new();
     if let Some(path) = layout_path() {
@@ -818,6 +845,12 @@ pub struct Pkiller {
     look_saturation: f32,
     /// Mean brightness behind the glass (engine readback), for the adaptive wash. None = no glass.
     backdrop_lum: Option<f32>,
+    /// Floating mini-window: OFF by default (zero cost until enabled); the shared snapshot is
+    /// fed at 1 Hz only while it is open. Graph visibility lives in the snapshot itself.
+    mini_on: bool,
+    mini_snap: std::sync::Arc<std::sync::Mutex<MiniSnapshot>>,
+    mini_glass: u8,        // 0 = none, 1 = attach attempted, 2+ = settled
+    mini_topmost: bool,
     win_style_applied: bool,
     /// Window size cache for overlay clamping (updated each render).
     win_w: f32,
@@ -895,6 +928,10 @@ impl Pkiller {
             look_refraction: 67.0,
             look_saturation: 62.0,
             backdrop_lum: None,
+            mini_on: false,
+            mini_snap: std::sync::Arc::new(std::sync::Mutex::new(MiniSnapshot::default())),
+            mini_glass: 0,
+            mini_topmost: false,
             win_style_applied: false,
             theme: load_theme(),
             col_order,
@@ -988,6 +1025,8 @@ impl Pkiller {
                 _ = this.update_in(window, move |view: &mut Pkiller, window, cx| {
                     // Glass sync: attach / detach / observe the real glass backdrop (1 Hz).
                     view.sync_glass(window);
+                    // Floating mini-window feed + lifecycle (one flag check when off).
+                    view.mini_tick(psample.as_ref());
                     // Window-size memory: persist bounds when they change (checked each tick;
                     // the file write only happens after an actual move/resize). Win11 frame
                     // math shifts the realized rect a few px vs the requested bounds (border/
@@ -1590,7 +1629,7 @@ impl Pkiller {
             .flex().items_center().gap_2()
             .text_size(px(12.)).text_color(ink())
             .child(Icon::default().data(pause_icon).size(px(14.)))
-            .child(Label::new(self.t(if self.paused { "Resume" } else { "Pause" })));
+            .child(Label::new(self.t(if self.paused { "Resume" } else { "Pause" })).text_color(ink()));
         let pause_btn = click(pause_btn, "pause", cx.listener(|this: &mut Pkiller, _, _, cx| {
             this.paused = !this.paused;
             cx.notify();
@@ -1636,12 +1675,12 @@ impl Pkiller {
             .text_size(px(11.)).text_color(ink_faint())
             .child(Label::new(
                 self.t_fmt("{0} apps · {1} processes", &self.groups.len().to_string(), &total_procs.to_string()),
-            ))
+            ).text_color(ink_faint()))
             .children(self.paused.then(|| {
-                div().text_color(warning()).child(Label::new(self.t("paused")))
+                div().text_color(warning()).child(Label::new(self.t("paused")).text_color(warning()))
             }))
-            .child(Label::new(format!("{:.1} GB RAM", mem_gb)))
-            .child(Label::new(self.t("CPU")))
+            .child(Label::new(format!("{:.1} GB RAM", mem_gb)).text_color(ink_faint()))
+            .child(Label::new(self.t("CPU")).text_color(ink_faint()))
             .child(
                 // CPU meter (prototype's .meter): 72×4 track + accent fill. The h_full wrapper
                 // keeps the fixed-size fill alive under the items_center cross-axis rule.
@@ -1651,12 +1690,116 @@ impl Pkiller {
                         .child(div().h_full().rounded(px(2.)).bg(accent()).w(px(((72.0 * cpu / 100.0).max(0.0)) as f32))),
                 ),
             )
-            .child(Label::new(format!("{:.0}%", cpu)))
+            .child(Label::new(format!("{:.0}%", cpu)).text_color(ink_faint()))
             .child(div().flex_1())
             .children(self.status_note.as_ref().map(|n| {
-                div().text_color(accent()).child(Label::new(n.clone()))
+                div().text_color(accent()).child(Label::new(n.clone()).text_color(accent()))
             }))
-            .child(Label::new(self.t_fmt("tick {0}", &self.tick.to_string(), "")))
+            .child(Label::new(self.t_fmt("tick {0}", &self.tick.to_string(), "")).text_color(ink_faint()))
+    }
+
+    /// Floating mini-window: open/close + per-graph toggles. The window closes itself when
+    /// `close_requested` lands in the shared snapshot (✕ button or settings toggle-off).
+    fn set_mini_on(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on == self.mini_on { return; }
+        self.mini_on = on;
+        let graphs = { self.mini_snap.lock().unwrap().graphs };
+        save_mini(on, &graphs);
+        if on {
+            self.open_mini_window(cx);
+        } else {
+            self.mini_snap.lock().unwrap().close_requested = true;
+        }
+        cx.notify();
+    }
+
+    fn toggle_mini_graph(&mut self, i: usize, cx: &mut Context<Self>) {
+        let mut s = self.mini_snap.lock().unwrap();
+        s.graphs[i] = !s.graphs[i];
+        let graphs = s.graphs;
+        drop(s);
+        save_mini(self.mini_on, &graphs);
+        cx.notify();
+    }
+
+    fn open_mini_window(&mut self, cx: &mut Context<Self>) {
+        // Top-right of the primary monitor, clear of the taskbar (which sits at the bottom).
+        let screen_w = unsafe { GetSystemMetrics(0) };
+        let x = (screen_w - 276).max(8);
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(x as f32), px(10.)),
+                size: size(px(264.), px(192.)),
+            })),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: None, appears_transparent: true, traffic_light_position: None,
+            }),
+            focus: false,
+            show: true,
+            ..Default::default()
+        };
+        let snap = self.mini_snap.clone();
+        let built = cx.open_window_sync(opts, move |_window, cx| {
+            cx.new(|_| MiniView { snap: snap.clone(), ticked: false })
+        });
+        if built.is_err() { self.mini_on = false; }
+    }
+
+    /// 1 Hz mini-window feed + glass/topmost lifecycle. No-op (one flag check) when off.
+    fn mini_tick(&mut self, psample: Option<&pk_win::perf::PerfSample>) {
+        {
+            let mut s = self.mini_snap.lock().unwrap();
+            if s.close_requested {
+                s.close_requested = false;
+                if self.mini_on {
+                    self.mini_on = false;
+                    save_mini(false, &s.graphs);
+                }
+                // The window is gone: drop its glass/topmost bookkeeping and stale HWND.
+                s.hwnd = None;
+                self.mini_topmost = false;
+                self.mini_glass = 0;
+            }
+            s.names = [self.t("CPU"), self.t("Memory"), self.t("GPU"), self.t("Disk"), self.t("Network")];
+        }
+        if !self.mini_on { return; }
+        if let Some(p) = psample {
+            let mut s = self.mini_snap.lock().unwrap();
+            s.cpu = p.cpu_pct as f64;
+            s.mem_used = p.mem_used_mb;
+            s.mem_total = p.mem_total_mb;
+            s.gpu_mem = p.gpu_mem_used_mb.unwrap_or(0.0);
+            s.disk_r = p.disk_read_mbs;
+            s.disk_w = p.disk_write_mbs;
+            s.net_rx = p.net_rx_mbps;
+            s.net_tx = p.net_tx_mbps;
+            push_hist(&mut s.hist_cpu, p.cpu_pct as f64);
+            push_hist(&mut s.hist_mem, p.mem_used_mb);
+            push_hist(&mut s.hist_gpu, p.gpu_mem_used_mb.unwrap_or(0.0));
+            push_hist(&mut s.hist_disk, p.disk_read_mbs + p.disk_write_mbs);
+            push_hist(&mut s.hist_net, p.net_rx_mbps + p.net_tx_mbps);
+        }
+        // Always-on-top once per window; glass follows the Background slider like the main one.
+        let hwnd = self.mini_snap.lock().unwrap().hwnd;
+        if let Some(h) = hwnd {
+            if !self.mini_topmost {
+                unsafe {
+                    SetWindowPos(
+                        h as *mut std::ffi::c_void, (-1isize) as *mut std::ffi::c_void,
+                        0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                self.mini_topmost = true;
+            }
+            let want = self.bg_opacity < 95.0;
+            if want && self.mini_glass == 0 {
+                rf_glass::attach_with(h, rf_glass::GlassOptions::window(true));
+                self.mini_glass = 1;
+            } else if !want && self.mini_glass != 0 {
+                rf_glass::detach(h);
+                self.mini_glass = 0;
+            }
+        }
     }
 
     /// Glass sync (called from the 1 Hz tick): the real bend-and-frost backdrop engine —
@@ -2326,6 +2469,36 @@ impl Pkiller {
             .child(col_grid)
             .child(win_header)
             .child(win_row)
+            .child({
+                // Mini window section: master toggle (off by default = zero resource use);
+                // per-graph checkboxes appear only while it is on.
+                let master = div().h(px(26.)).px(px(10.)).rounded(px(13.))
+                    .flex().items_center().justify_center()
+                    .bg(if self.mini_on { accent_soft() } else { Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.05 } })
+                    .child(Label::new(self.t("Floating graphs")).text_size(px(11.5))
+                        .text_color(if self.mini_on { accent() } else { ink_dim() }));
+                let master = click(master, "set_mini", cx.listener(|this: &mut Pkiller, _, _, cx| {
+                    this.set_mini_on(!this.mini_on, cx);
+                }));
+                let graphs = self.mini_snap.lock().unwrap().graphs;
+                let mut chips = div().flex().items_center().gap(px(6.)).flex_wrap();
+                for (i, key) in ["CPU", "Memory", "GPU", "Disk", "Network"].iter().enumerate() {
+                    let on = graphs[i];
+                    let chip = div().h(px(24.)).px(px(9.)).rounded(px(12.))
+                        .flex().items_center().justify_center()
+                        .bg(if on { accent_soft() } else { Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.05 } })
+                        .child(Label::new(format!("{}{}", if on { "✓ " } else { "" }, self.t(key))).text_size(px(11.))
+                            .text_color(if on { accent() } else { ink_dim() }));
+                    let chip = click(chip, format!("mini_graph_{}", i), cx.listener(move |this: &mut Pkiller, _, _, cx| {
+                        this.toggle_mini_graph(i, cx);
+                    }));
+                    chips = chips.child(chip);
+                }
+                div().px_3().pt(px(10.)).pb(px(4.)).v_flex().gap(px(6.))
+                    .child(Label::new(self.t("Mini window")).text_size(px(13.5)).text_color(ink()))
+                    .child(master)
+                    .child(if self.mini_on { chips } else { div() })
+            })
             .child(
                 div().px_3().pt(px(10.)).pb(px(4.))
                     .child(Label::new(self.t("Keyboard shortcuts")).text_size(px(13.5)).text_color(ink())),
@@ -2404,7 +2577,7 @@ impl Pkiller {
                 &format!("{:.0}%", cpu_sum),
                 &format!("{:.0} MB", mem_sum_mb),
                 &format!("{:.1} Mb/s", net_mbps),
-            )).text_size(px(11.5)).text_color(ink_dim()));
+            )).text_size(px(11.5)).text_color(ink_dim())).text_color(ink_dim());
 
         // Fixed header above the scroll region (prototype's sticky header): uppercase, with
         // Name/CPU/Memory sortable — click toggles direction, arrow shows the active one.
@@ -2417,7 +2590,8 @@ impl Pkiller {
             let label_cell: Div = match ck.as_str() {
                 "CPU" => self.sort_cell("CPU", SortMetric::Cpu, Some(w), cx),
                 "MEMORY" => self.sort_cell("MEMORY", SortMetric::Memory, Some(w), cx),
-                _ => div().flex().items_center().justify_end().child(Label::new(self.col_label(ck))),
+                _ => div().flex().items_center().justify_end()
+                    .child(Label::new(self.col_label(ck)).text_size(px(10.5)).text_color(ink_dim())),
             };
             let k = ck.clone();
             let k_move = ck.clone();
@@ -2545,7 +2719,7 @@ impl Pkiller {
                 .bg(if selected { accent() } else { transparent() })
                 .flex().items_center().justify_center()
                 .text_size(px(10.)).text_color(white())
-                .child(Label::new(if selected { "✓" } else { "" }));
+                .child(Label::new(if selected { "✓" } else { "" }).text_color(white()));
             let cb = click(cb, format!("cb_{}", cb_key), cx.listener(move |this: &mut Pkiller, _, _, cx| {
                 cx.stop_propagation();
                 this.toggle_select(cb_key.clone());
@@ -2571,7 +2745,7 @@ impl Pkiller {
             let appicon = div().w(px(20.)).h(px(20.)).rounded(px(5.)).bg(app_icon_bg(&g.display_name))
                 .flex().items_center().justify_center()
                 .text_size(px(10.)).text_color(white())
-                .child(Label::new(initial));
+                .child(Label::new(initial).text_color(white()));
 
             // Row-end power button — visible when selected (prototype: hover/selected state).
             let end_cell: Div = if selected {
@@ -2597,7 +2771,7 @@ impl Pkiller {
                 .child(div().h_full().flex().items_center().child(cb))
                 .child(chev)
                 .child(div().h_full().flex().items_center().child(appicon))
-                .child(div().flex_1().truncate().text_size(px(12.5)).text_color(ink()).child(Label::new(g.display_name.clone())));
+                .child(div().flex_1().truncate().text_size(px(12.5)).text_color(ink()).child(Label::new(g.display_name.clone()).text_color(ink())));
             // Data cells follow the user's column order + widths (header drag persists both).
             for ck in self.col_order.iter() {
                 if self.col_hidden.contains(ck.as_str()) { continue; }
@@ -2606,22 +2780,22 @@ impl Pkiller {
                     "CPU" => div().w(px(w)).h(px(26.)).flex().items_center().justify_end().rounded(px(6.))
                         .bg(heat_bg(g.cpu_percent)).text_size(px(12.))
                         .text_color(if g.cpu_percent > 25.0 { ink() } else { ink_dim() })
-                        .child(Label::new(format!("{:.1}%", g.cpu_percent))),
+                        .child(Label::new(format!("{:.1}%", g.cpu_percent)).text_color(if g.cpu_percent > 25.0 { ink() } else { ink_dim() })),
                     "MEMORY" => div().w(px(w)).h(px(26.)).flex().items_center().justify_end().rounded(px(6.))
                         .bg(heat_bg(self.perf.as_ref().map(|p| if p.mem_total_mb > 0.0 { mem_mb / p.mem_total_mb * 100.0 } else { 0.0 }).unwrap_or(0.0)))
                         .text_size(px(12.))
                         .text_color(if mem_mb > 800.0 { ink() } else { ink_dim() })
-                        .child(Label::new(format!("{:.0} MB", mem_mb))),
+                        .child(Label::new(format!("{:.0} MB", mem_mb)).text_color(if mem_mb > 800.0 { ink() } else { ink_dim() })),
                     "PROCS" => div().w(px(w)).flex().justify_end().text_size(px(12.)).text_color(ink_dim())
-                        .child(Label::new(format!("{}", g.process_count()))),
+                        .child(Label::new(format!("{}", g.process_count())).text_color(ink_dim())),
                     "READ" => div().w(px(w)).flex().justify_end().text_size(px(12.)).text_color(ink_dim())
-                        .child(Label::new(format!("{:.1} MB/s", read_mbs))),
+                        .child(Label::new(format!("{:.1} MB/s", read_mbs)).text_color(ink_dim())),
                     "WRITE" => div().w(px(w)).flex().justify_end().text_size(px(12.)).text_color(ink_dim())
-                        .child(Label::new(format!("{:.1} MB/s", write_mbs))),
+                        .child(Label::new(format!("{:.1} MB/s", write_mbs)).text_color(ink_dim())),
                     "COMMIT" => div().w(px(w)).flex().justify_end().text_size(px(12.)).text_color(ink_dim())
-                        .child(Label::new(format!("{:.0} MB", MetricsAggregator::working_set_mb(g.private_bytes)))),
+                        .child(Label::new(format!("{:.0} MB", MetricsAggregator::working_set_mb(g.private_bytes))).text_color(ink_dim())),
                     _ => div().w(px(w)).flex().justify_end().text_size(px(12.)).text_color(ink_dim())
-                        .child(Label::new(format!("{:.1} MB/s", rate_mbs))),
+                        .child(Label::new(format!("{:.1} MB/s", rate_mbs)).text_color(ink_dim())),
                 };
                 row = row.child(cell);
             }
@@ -2783,26 +2957,26 @@ impl Pkiller {
             let appicon = div().w(px(20.)).h(px(20.)).rounded(px(5.)).bg(app_icon_bg(&icon_source))
                 .flex().items_center().justify_center()
                 .text_size(px(10.)).text_color(white())
-                .child(Label::new(initial));
+                .child(Label::new(initial).text_color(white()));
 
             list = list.child(
                 div().h(px(38.)).w_full().flex().items_center().gap_2().px(px(14.))
                     .child(div().w(px(76.)).text_size(px(12.)).text_color(ink_faint())
-                        .child(Label::new(p.pid.to_string())))
+                        .child(Label::new(p.pid.to_string()).text_color(ink_faint())))
                     .child(div().w(px(depth as f32 * 14.0)))
                     .child(div().h_full().flex().items_center().child(appicon))
-                    .child(div().flex_1().truncate().text_size(px(12.5)).text_color(ink()).child(Label::new(p.name.clone())))
+                    .child(div().flex_1().truncate().text_size(px(12.5)).text_color(ink()).child(Label::new(p.name.clone()).text_color(ink())))
                     .child(div().w(px(100.)).text_size(px(11.5))
                         .text_color(if p.is_accessible { ink_dim() } else { warning() })
-                        .child(Label::new(self.t(if p.is_accessible { "Running" } else { "Elevated" }))))
+                        .child(Label::new(self.t(if p.is_accessible { "Running" } else { "Elevated" })).text_color(if p.is_accessible { ink_dim() } else { warning() })))
                     .child(div().w(px(92.)).flex().justify_end().text_size(px(12.))
                         .text_color(if p.cpu_percent > 25.0 { ink() } else { ink_dim() })
-                        .child(Label::new(format!("{:.1}%", p.cpu_percent))))
+                        .child(Label::new(format!("{:.1}%", p.cpu_percent)).text_color(if p.cpu_percent > 25.0 { ink() } else { ink_dim() })))
                     .child(div().w(px(104.)).flex().justify_end().text_size(px(12.))
                         .text_color(if mem_mb > 800.0 { ink() } else { ink_dim() })
-                        .child(Label::new(format!("{:.0} MB", mem_mb))))
+                        .child(Label::new(format!("{:.0} MB", mem_mb)).text_color(if mem_mb > 800.0 { ink() } else { ink_dim() })))
                     .child(div().w(px(104.)).flex().justify_end().text_size(px(12.)).text_color(ink_dim())
-                        .child(Label::new(format!("{:.1} MB/s", rate_mbs)))),
+                        .child(Label::new(format!("{:.1} MB/s", rate_mbs)).text_color(ink_dim()))),
             );
         }
 
@@ -2841,7 +3015,7 @@ impl Pkiller {
                                 self.t("No startup entries found.")
                             } else {
                                 self.t_fmt("No startup entries match “{0}”.", &query, "")
-                            }).text_size(px(12.5)).text_color(ink_dim())),
+                            }).text_size(px(12.5)).text_color(ink_dim())).text_color(ink_dim()),
                     );
                 }
                 for e in filtered {
@@ -2889,11 +3063,11 @@ impl Pkiller {
                     list = list.child(
                         div().h(px(38.)).w_full().flex().items_center().gap_2().px(px(14.))
                             .child(div().flex_1().truncate().text_size(px(12.5)).text_color(ink())
-                                .child(Label::new(e.name.clone())))
+                                .child(Label::new(e.name.clone()).text_color(ink())))
                             .child(div().flex_1().truncate().text_size(px(11.5)).text_color(ink_dim())
-                                .child(Label::new(e.command.clone())))
+                                .child(Label::new(e.command.clone()).text_color(ink_dim())))
                             .child(div().w(px(150.)).flex().justify_end().text_size(px(11.5))
-                                .text_color(ink_faint()).child(Label::new(self.t(&e.location))))
+                                .text_color(ink_faint()).child(Label::new(self.t(&e.location)).text_color(ink_faint())))
                             .child(div().w(px(64.)).h_full().flex().items_center().justify_end()
                                 .child(toggle_el)),
                     );
@@ -2952,16 +3126,16 @@ impl Pkiller {
                     list = list.child(
                         div().h(px(38.)).w_full().flex().items_center().gap_2().px(px(14.))
                             .child(div().flex_1().truncate().text_size(px(12.5)).text_color(ink())
-                                .child(Label::new(user)))
+                                .child(Label::new(user).text_color(ink())))
                             .child(div().w(px(90.)).text_size(px(12.)).text_color(ink_dim())
-                                .child(Label::new(format!("#{}", s.session_id))))
+                                .child(Label::new(format!("#{}", s.session_id)).text_color(ink_dim())))
                             .child(status_cell)
                             .child(div().w(px(92.)).flex().justify_end().text_size(px(12.))
                                 .text_color(if active { ink_dim() } else { ink_faint() })
-                                .child(Label::new(if active { format!("{:.1}%", cpu) } else { "—".to_string() })))
+                                .child(Label::new(if active { format!("{:.1}%", cpu) } else { "—".to_string() }).text_color(if active { ink_dim() } else { ink_faint() })))
                             .child(div().w(px(104.)).flex().justify_end().text_size(px(12.))
                                 .text_color(if active { ink_dim() } else { ink_faint() })
-                                .child(Label::new(if active { format!("{:.0} MB", mem_mb) } else { "—".to_string() }))),
+                                .child(Label::new(if active { format!("{:.0} MB", mem_mb) } else { "—".to_string() }).text_color(if active { ink_dim() } else { ink_faint() }))),
                     );
                 }
             }
@@ -3003,7 +3177,7 @@ impl Pkiller {
                                 self.t("No services found.")
                             } else {
                                 self.t_fmt("No services match “{0}”.", &query, "")
-                            }).text_size(px(12.5)).text_color(ink_dim())),
+                            }).text_size(px(12.5)).text_color(ink_dim())).text_color(ink_dim()),
                     );
                 }
                 for s in filtered {
@@ -3012,7 +3186,7 @@ impl Pkiller {
                         .bg(if s.running { rgb(0x30d158) } else { Rgba { r: 0.55, g: 0.55, b: 0.60, a: 1.0 } });
                     let status_cell = div().w(px(110.)).flex().items_center().gap_2()
                         .child(div().h_full().flex().items_center().child(dot))
-                        .child(Label::new(self.t(if s.running { "Running" } else { "Stopped" })));
+                        .child(Label::new(self.t(if s.running { "Running" } else { "Stopped" })).text_color(ink_dim()));
 
                     // Actions (prototype): running → danger Stop behind the confirm dialog;
                     // stopped → Start, instant + additive. Unelevated failures surface honestly
@@ -3035,7 +3209,7 @@ impl Pkiller {
                             .border_1().border_color(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.12 })
                             .flex().items_center()
                             .text_size(px(11.5)).text_color(ink())
-                            .child(Label::new(self.t("Start")));
+                            .child(Label::new(self.t("Start")).text_color(ink()));
                         click(btn, format!("svc_start_{}", sname),
                             cx.listener(move |this: &mut Pkiller, _, window, cx| {
                                 match pk_win::services::start_service(&sname) {
@@ -3050,15 +3224,15 @@ impl Pkiller {
                     list = list.child(
                         div().h(px(38.)).w_full().flex().items_center().gap_2().px(px(14.))
                             .child(div().w(px(200.)).text_size(px(12.5)).text_color(ink())
-                                .child(Label::new(s.name.clone())))
+                                .child(Label::new(s.name.clone()).text_color(ink())))
                             .child(div().flex_1().truncate().text_size(px(12.)).text_color(ink_dim())
-                                .child(Label::new(s.display_name.clone())))
+                                .child(Label::new(s.display_name.clone()).text_color(ink_dim())))
                             .child(status_cell)
                             .child(div().w(px(76.)).flex().justify_end().text_size(px(12.))
                                 .text_color(ink_faint())
-                                .child(Label::new(if s.pid > 0 { s.pid.to_string() } else { "—".to_string() })))
+                                .child(Label::new(if s.pid > 0 { s.pid.to_string() } else { "—".to_string() }).text_color(ink_faint())))
                             .child(div().w(px(110.)).text_size(px(12.)).text_color(ink_dim())
-                                .child(Label::new(self.t(&s.start_type))))
+                                .child(Label::new(self.t(&s.start_type)).text_color(ink_dim())))
                             .child(div().w(px(84.)).h_full().flex().items_center().justify_end()
                                 .child(action)),
                     );
@@ -3097,7 +3271,7 @@ impl Pkiller {
         let cancel_btn = div().h_8().px_3().rounded(px(8.)).bg(hover_bg())
             .flex().items_center()
             .text_size(px(12.5)).text_color(ink())
-            .child(Label::new(self.t("Cancel")));
+            .child(Label::new(self.t("Cancel")).text_color(ink()));
         let cancel_btn = click(cancel_btn, "dlg_cancel", cx.listener(|this: &mut Pkiller, _, _, cx| {
             this.pending_stop = None;
             cx.notify();
@@ -3107,7 +3281,7 @@ impl Pkiller {
             .bg(if force { danger() } else { accent() })
             .flex().items_center()
             .text_size(px(12.5)).text_color(white())
-            .child(Label::new(self.t(if force { "Force stop" } else { "Close all" })));
+            .child(Label::new(self.t(if force { "Force stop" } else { "Close all" })).text_color(white()));
         let ok_btn = click(ok_btn, "dlg_ok", cx.listener(|this: &mut Pkiller, _, _, cx| {
             this.execute_pending();
             cx.notify();
@@ -3153,7 +3327,7 @@ impl Pkiller {
         let cancel_btn = div().h_8().px_3().rounded(px(8.)).bg(hover_bg())
             .flex().items_center()
             .text_size(px(12.5)).text_color(ink())
-            .child(Label::new(self.t("Cancel")));
+            .child(Label::new(self.t("Cancel")).text_color(ink()));
         let cancel_btn = click(cancel_btn, "dlg_cancel_op", cx.listener(|this: &mut Pkiller, _, _, cx| {
             this.pending_op = None;
             cx.notify();
@@ -3162,7 +3336,7 @@ impl Pkiller {
         let ok_btn = div().h_8().px_3().rounded(px(8.)).bg(danger())
             .flex().items_center()
             .text_size(px(12.5)).text_color(white())
-            .child(Label::new(self.t("Stop")));
+            .child(Label::new(self.t("Stop")).text_color(white()));
         let ok_btn = click(ok_btn, "dlg_ok_op", cx.listener(|this: &mut Pkiller, _, window, cx| {
             this.execute_pending_op(window, cx);
         }));
@@ -3397,7 +3571,7 @@ impl Pkiller {
                 .flex().items_center().justify_between()
                 .text_size(px(12.5))
                 .text_color(if active { accent() } else { ink() })
-                .child(Label::new(name.to_string()))
+                .child(Label::new(name.to_string()).text_color(if active { accent() } else { ink() }))
                 .child(Label::new(if active { "✓" } else { "" }).text_size(px(12.)).text_color(accent()));
             let row = click(row, format!("langrow_{}", code), cx.listener(move |this: &mut Pkiller, _, _, cx| {
                 this.l10n.lang = c.clone();
@@ -3789,6 +3963,14 @@ impl Render for Pkiller {
             rf_glass::set_look(rf_glass::LookParams {
                 frost: look[0], tint: look[1], refraction: look[2], saturation: look[3],
             });
+            // Persisted mini-window prefs; reopen the floating window if it was left on.
+            let (mini_on, graphs) = load_mini();
+            self.mini_on = mini_on;
+            {
+                let mut s = self.mini_snap.lock().unwrap();
+                s.graphs = graphs;
+            }
+            if mini_on { self.open_mini_window(cx); }
             if self.aot || self.opacity_pct < 100.0 {
                 self.apply_win_style(window);
             }
@@ -3971,4 +4153,125 @@ fn main() {
             })
             .detach_and_log_err(cx);
         });
+}
+
+/// Shared feed for the floating mini-window: the main tick writes, the mini view reads at 1 Hz.
+#[derive(Default)]
+struct MiniSnapshot {
+    graphs: [bool; 5],       // CPU / Memory / GPU / Disk / Network visibility
+    names: [String; 5],      // translated row labels (written by the main side)
+    close_requested: bool,   // set by ✕ or the settings toggle-off; consumed by the main tick
+    hwnd: Option<isize>,     // captured by the mini view on first render (glass + topmost)
+    cpu: f64, mem_used: f64, mem_total: f64, gpu_mem: f64,
+    disk_r: f64, disk_w: f64, net_rx: f64, net_tx: f64,
+    hist_cpu: std::collections::VecDeque<f64>,
+    hist_mem: std::collections::VecDeque<f64>,
+    hist_gpu: std::collections::VecDeque<f64>,
+    hist_disk: std::collections::VecDeque<f64>,
+    hist_net: std::collections::VecDeque<f64>,
+}
+
+fn push_hist(dq: &mut std::collections::VecDeque<f64>, v: f64) {
+    if dq.len() >= 40 { dq.pop_front(); }
+    dq.push_back(v);
+}
+
+struct MiniView {
+    snap: std::sync::Arc<std::sync::Mutex<MiniSnapshot>>,
+    ticked: bool,
+}
+
+/// One sparkline (filled-free stroke over the last 40 samples), scaled to `scale`.
+fn mini_spark(hist: &[f64], color: u32, scale: f64) -> impl IntoElement {
+    let hist = hist.to_vec();
+    canvas(|_, _, _| (), move |bounds, _, window, _| {
+        let w = f32::from(bounds.size.width);
+        let h = f32::from(bounds.size.height);
+        let ox = f32::from(bounds.origin.x);
+        let oy = f32::from(bounds.origin.y);
+        if hist.len() < 2 || scale <= 0.0 { return; }
+        let cw = w / hist.len() as f32;
+        let mut builder = PathBuilder::stroke(px(1.2));
+        for (i, v) in hist.iter().enumerate() {
+            let x = ox + cw * (i as f32 + 0.5);
+            let frac = (v / scale).clamp(0.0, 1.0) as f32;
+            let y = oy + h - 1.5 - frac * (h - 3.0);
+            if i == 0 { builder.move_to(point(px(x), px(y))); } else { builder.line_to(point(px(x), px(y))); }
+        }
+        if let Ok(path) = builder.build() { window.paint_path(path, rgb(color)); }
+    })
+}
+
+impl Render for MiniView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.ticked {
+            self.ticked = true;
+            // Transparent base so the glass engine (when attached) shows through; on engine
+            // failure the translucent card fill below remains a fine standalone backdrop.
+            window.set_background_appearance(appearance_for_bg(50.0));
+            // Own 1 Hz redraw loop — reads the shared snapshot, no cross-entity plumbing.
+            cx.spawn_in(window, async move |this, window| {
+                loop {
+                    window.background_executor().timer(Duration::from_secs(1)).await;
+                    _ = this.update_in(window, move |_mini: &mut MiniView, _w, cx| { cx.notify(); });
+                }
+            }).detach();
+        }
+        // Capture our HWND once — the main tick uses it for glass + always-on-top.
+        if let Ok(wh) = HasWindowHandle::window_handle(window) {
+            if let RawWindowHandle::Win32(w32) = wh.as_raw() {
+                let mut s = self.snap.lock().unwrap();
+                if s.hwnd.is_none() { s.hwnd = Some(w32.hwnd.get()); }
+            }
+        }
+        let s = self.snap.lock().unwrap();
+        if s.close_requested { return div(); }
+
+        let auto = |h: &Vec<f64>| h.iter().cloned().fold(0.0f64, f64::max).max(1.0);
+        let mut card = div().v_flex().w_full().h_full().rounded(px(12.))
+            .bg(Rgba { r: 0.10, g: 0.10, b: 0.13, a: 0.55 })
+            .p(px(8.)).gap_1();
+
+        // Header: pure drag zone. The ✕ lives OUTSIDE it (absolute, top-right) — a mouse-down
+        // on the header starts a window move and would swallow the close click.
+        let header = div().h(px(20.)).flex().items_center().px(px(4.))
+            .on_mouse_down(MouseButton::Left, cx.listener(|_this: &mut MiniView, _, window: &mut Window, _| {
+                window.start_window_move();
+            }))
+            .child(Label::new("PKiller").text_size(px(10.)).text_color(ink_faint()));
+        card = card.child(header);
+        let close_el = div().absolute().top(px(6.)).left(px(238.)).w(px(18.)).h(px(18.))
+            .flex().items_center().justify_center()
+            .child(Label::new("✕").text_size(px(11.)).text_color(danger()));
+        let close_el = click(close_el, "mini_close", cx.listener(|this: &mut MiniView, _, window: &mut Window, _| {
+            this.snap.lock().unwrap().close_requested = true;
+            window.remove_window();
+        }));
+        card = card.child(close_el);
+
+        for i in 0..5usize {
+            if !s.graphs[i] { continue; }
+            let hist_cpu: Vec<f64> = s.hist_cpu.iter().copied().collect();
+            let hist_mem: Vec<f64> = s.hist_mem.iter().copied().collect();
+            let hist_gpu: Vec<f64> = s.hist_gpu.iter().copied().collect();
+            let hist_disk: Vec<f64> = s.hist_disk.iter().copied().collect();
+            let hist_net: Vec<f64> = s.hist_net.iter().copied().collect();
+            let (value, hist, color, scale) = match i {
+                0 => (format!("{:.0}%", s.cpu), hist_cpu, 0x30d158u32, 100.0),
+                1 => (format!("{:.1}/{:.0} GB", s.mem_used / 1024.0, s.mem_total / 1024.0),
+                      hist_mem, 0x0a84ffu32, s.mem_total.max(1.0)),
+                // GPU: memory in use — whole-GPU utilization is ETW-only on Windows (no PDH counter).
+                2 => { let sc = auto(&hist_gpu).max(4096.0); (format!("{:.1} GB", s.gpu_mem / 1024.0), hist_gpu, 0xbf5af9u32, sc) }
+                3 => { let sc = auto(&hist_disk).max(10.0); (format!("R {:.1} · W {:.1}", s.disk_r, s.disk_w), hist_disk, 0xff9f0au32, sc) }
+                _ => { let sc = auto(&hist_net).max(10.0); (format!("↓ {:.1} · ↑ {:.1} Mb/s", s.net_rx, s.net_tx), hist_net, 0x64d2ffu32, sc) }
+            };
+            let row = div().h(px(24.)).flex().items_center().gap_2().px(px(4.))
+                .child(div().w(px(52.)).child(Label::new(s.names[i].clone()).text_size(px(10.)).text_color(ink_dim())))
+                .child(div().w(px(84.)).flex().justify_end()
+                    .child(Label::new(value).text_size(px(9.5)).text_color(ink())))
+                .child(div().flex_1().h(px(18.)).child(mini_spark(&hist, color, scale)));
+            card = card.child(row);
+        }
+        card
+    }
 }
